@@ -1,10 +1,35 @@
-import React, { useState } from 'react';
+import React, { useState, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { Settings, Dices, Coins, Activity, BarChart2, RefreshCw, Info, AlertCircle } from 'lucide-react';
-import { GameMode, AnalysisResults } from './types';
-import { parseInput, calculateStats, runSimulations, analyzeData } from './lib/analyzer';
+import {
+  CheckCircle2,
+  AlertTriangle,
+  ShieldAlert,
+  Trophy,
+  RotateCcw,
+} from 'lucide-react';
+import { GameMode, AnalysisResults, RoundHistoryEntry } from './types';
+import {
+  parseInput,
+  calculateStats,
+  runSimulations,
+  analyzeData,
+  generateTrueRandomSequence,
+} from './lib/analyzer';
+import { MrRandomLogo } from './components/MrRandomLogo';
+import { SequenceInputStudio } from './components/SequenceInputStudio';
 import { StatCard } from './components/StatCard';
-import { HistogramChart, DiceBarChart, RunLengthChart, RunningMeanChart } from './components/Charts';
+import {
+  HistogramChart,
+  OutcomeDistributionChart,
+  RunLengthChart,
+  RunningMeanChart,
+} from './components/Charts';
+import {
+  RandomnessRadarChart,
+  SequenceRibbon,
+  TransitionMatrixChart,
+  AutocorrelationChart,
+} from './components/ForensicVisuals';
 
 export default function App() {
   const [mode, setMode] = useState<GameMode>('coin');
@@ -12,417 +37,788 @@ export default function App() {
   const [simRuns, setSimRuns] = useState(1000);
   const [results, setResults] = useState<AnalysisResults | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [wasTrueRng, setWasTrueRng] = useState(false);
   const [error, setError] = useState('');
+  const [history, setHistory] = useState<RoundHistoryEntry[]>([]);
 
-  const handleAnalyze = () => {
+  const resultsRef = useRef<HTMLDivElement | null>(null);
+
+  const handleModeChange = (nextMode: GameMode) => {
+    if (nextMode === mode) return;
+    setMode(nextMode);
+    setInputString('');
+    setResults(null);
+    setWasTrueRng(false);
+    setError('');
+  };
+
+  const handleInputChange = (val: string, fromRng = false) => {
+    setInputString(val);
+    setWasTrueRng(fromRng);
+    if (error) setError('');
+  };
+
+  const runAnalysisForInput = (rawInput: string, activeMode: GameMode, isRngSample: boolean) => {
     setError('');
     setResults(null);
     setIsAnalyzing(true);
 
     setTimeout(() => {
       try {
-        const parsedData = parseInput(inputString, mode);
-        if (parsedData.length < 10) {
-          throw new Error('Please provide a longer sequence (at least 10 valid inputs) for meaningful analysis.');
+        const parsed = parseInput(rawInput, activeMode);
+        if (parsed.sequence.length < 15) {
+          throw new Error(
+            'Enter at least 15 valid entries (50+ recommended) so the statistical tests have enough power.'
+          );
+        }
+        if (activeMode === 'coin' && parsed.labels[1] === '?') {
+          throw new Error('Coin mode needs at least two different characters (such as H and T).');
         }
 
-        const userStats = calculateStats(parsedData, mode);
-        const simStatsArray = runSimulations(parsedData.length, simRuns, mode);
-        const analysis = analyzeData(userStats, simStatsArray, mode, parsedData.length);
-        
+        const userStats = calculateStats(parsed.sequence, activeMode, parsed.labels);
+        const simSamples = runSimulations(parsed.sequence.length, simRuns, activeMode);
+        const analysis = analyzeData(userStats, simSamples, activeMode);
+
         setResults(analysis);
-      } catch (err: any) {
-        setError(err.message || 'An error occurred during analysis.');
+
+        const entry: RoundHistoryEntry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: Date.now(),
+          mode: activeMode,
+          length: parsed.sequence.length,
+          overallScore: analysis.overallScore,
+          classification: analysis.classification,
+          sequencePreview: rawInput.replace(/\s+/g, '').slice(0, 14),
+          wasTrueRng: isRngSample,
+        };
+        setHistory((prev) => [entry, ...prev].slice(0, 6));
+
+        setTimeout(() => {
+          resultsRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 80);
+      } catch (err: unknown) {
+        const message = err instanceof Error ? err.message : 'An error occurred during analysis.';
+        setError(message);
       } finally {
         setIsAnalyzing(false);
       }
-    }, 2500); // 2.5 seconds to show the mystic animation
+    }, 1250);
   };
 
-  const getVerdictStyle = (text: string) => {
-    if (text.includes("Human bias") || text.includes("Low") || text.includes("Over-optimized") || text.includes("Unusual")) {
-      return "bg-amber-950/30 border-amber-500/30 text-amber-200";
+  const handleAnalyze = () => {
+    runAnalysisForInput(inputString, mode, wasTrueRng);
+  };
+
+  const handleGenerateTrueRng = () => {
+    const generated = generateTrueRandomSequence(mode, 60);
+    setInputString(generated);
+    setWasTrueRng(true);
+    runAnalysisForInput(generated, mode, true);
+  };
+
+  const bestHumanScore = history
+    .filter((h) => !h.wasTrueRng)
+    .reduce<number | null>((best, item) => (best === null || item.overallScore > best ? item.overallScore : best), null);
+
+  const getClassificationVisual = (cls: AnalysisResults['classification']) => {
+    if (cls === 'Likely True Random') {
+      return {
+        container: 'bg-emerald-950/25 border-emerald-500/30',
+        label: 'text-emerald-300',
+        score: 'text-emerald-300',
+        Icon: CheckCircle2,
+      };
     }
-    return "bg-emerald-950/30 border-emerald-500/30 text-emerald-200";
+    if (cls === 'Borderline / Subtle Bias') {
+      return {
+        container: 'bg-amber-950/25 border-amber-500/30',
+        label: 'text-amber-300',
+        score: 'text-amber-300',
+        Icon: AlertTriangle,
+      };
+    }
+    return {
+      container: 'bg-rose-950/25 border-rose-500/30',
+      label: 'text-rose-300',
+      score: 'text-rose-300',
+      Icon: ShieldAlert,
+    };
+  };
+
+  const getPercentileTone = (pct: number): 'normal' | 'caution' | 'bias' => {
+    if (pct <= 7 || pct >= 93) return 'bias';
+    if (pct <= 15 || pct >= 85) return 'caution';
+    return 'normal';
   };
 
   return (
-    <div className="min-h-screen bg-slate-950 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-950/40 via-slate-950 to-black text-slate-300 p-6 md:p-12 font-sans selection:bg-purple-500/30 pt-16">
-      <div className="max-w-5xl mx-auto space-y-8">
-        
-        {/* Header Section */}
-        <header className="flex flex-col items-center justify-center text-center gap-4 pb-8">
-          <motion.div 
-            initial={{ scale: 0.8, opacity: 0 }}
+    <div className="min-h-screen bg-slate-950 bg-[radial-gradient(ellipse_at_top,_var(--tw-gradient-stops))] from-indigo-950/45 via-slate-950 to-black text-slate-300 px-5 py-10 md:px-10 md:py-14 font-sans selection:bg-purple-500/30">
+      <div className="max-w-6xl mx-auto space-y-10">
+        {/* Hero Brand Header */}
+        <header className="flex flex-col items-center justify-center text-center gap-4 pb-2">
+          <motion.div
+            initial={{ scale: 0.88, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
-            transition={{ type: "spring", bounce: 0.5 }}
-            className="p-4 bg-slate-900/60 backdrop-blur-md rounded-full shadow-[0_0_20px_rgba(168,85,247,0.15)] border border-white/5 mb-2 relative"
+            transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
           >
-            <div className="absolute inset-0 rounded-full bg-purple-500/20 blur-xl"></div>
-            <Activity className="text-purple-400 drop-shadow-[0_0_8px_rgba(168,85,247,0.8)] w-10 h-10 relative z-10" />
+            <MrRandomLogo size="lg" />
           </motion.div>
-          <div>
-            <motion.h1 
-              initial={{ y: 20, opacity: 0 }}
+
+          <div className="space-y-3">
+            <motion.h1
+              initial={{ y: 12, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
-              transition={{ delay: 0.1 }}
-              className="text-5xl md:text-6xl font-display font-medium tracking-tight text-slate-100 drop-shadow-sm"
+              transition={{ delay: 0.06, duration: 0.4 }}
+              className="text-4xl sm:text-5xl md:text-6xl font-display font-semibold tracking-tight text-slate-100 text-balance"
             >
               Mr. Random
             </motion.h1>
-            <motion.p 
-              initial={{ y: 20, opacity: 0 }}
+            <motion.p
+              initial={{ y: 12, opacity: 0 }}
               animate={{ y: 0, opacity: 1 }}
-              transition={{ delay: 0.2 }}
-              className="text-slate-400 mt-4 text-lg max-w-lg mx-auto leading-relaxed"
+              transition={{ delay: 0.12, duration: 0.4 }}
+              className="text-slate-400 text-base md:text-lg max-w-xl mx-auto leading-relaxed text-balance"
             >
-              Think you can fake randomness? Enter a sequence and find out if you can trick the statistics engine.
+              Think you can impersonate pure chance? Enter a sequence of flips or rolls and see if you can outsmart a Monte Carlo forensics suite.
             </motion.p>
           </div>
+
+          {/* Quiet Session Scoreboard Strip (appears once player completes a round) */}
+          {history.length > 0 && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1 pt-2 text-xs font-mono text-slate-400 tabular-nums"
+            >
+              <span className="inline-flex items-center gap-1.5 text-slate-300">
+                <Trophy className="w-3.5 h-3.5 text-purple-400" />
+                Best Human Score:{' '}
+                <strong className="text-teal-300">
+                  {bestHumanScore !== null ? `${bestHumanScore}/100` : '—'}
+                </strong>
+              </span>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                Rounds Played: <strong className="text-slate-200">{history.length}</strong>
+              </span>
+              <span className="text-slate-600" aria-hidden="true">
+                ·
+              </span>
+              <span>
+                Last:{' '}
+                <strong className="text-slate-200">
+                  {history[0].overallScore}/100 ({history[0].wasTrueRng ? 'RNG' : history[0].mode})
+                </strong>
+              </span>
+            </motion.div>
+          )}
         </header>
 
-        {/* Input Section */}
-        <motion.div 
-          initial={{ y: 30, opacity: 0 }}
-          animate={{ y: 0, opacity: 1 }}
-          transition={{ delay: 0.3 }}
-          className="grid grid-cols-1 lg:grid-cols-3 gap-6"
-        >
-          {/* Controls */}
-          <div className="lg:col-span-1 space-y-6 bg-slate-900/40 backdrop-blur-md p-6 md:p-8 rounded-3xl border border-white/10 flex flex-col relative overflow-hidden shadow-[0_4px_30px_rgba(0,0,0,0.1)]">
-            <div className="absolute top-0 right-0 w-32 h-32 bg-purple-500/10 rounded-full blur-3xl -z-10"></div>
-            <div>
-              <label className="block text-sm font-medium text-slate-300 font-display mb-3">Game Mode</label>
-              <div className="flex bg-slate-950/60 p-1.5 rounded-xl border border-white/5 shadow-inner">
-                <button
-                  onClick={() => {
-                    setMode('coin');
-                    setResults(null);
-                  }}
-                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${
-                    mode === 'coin' ? 'bg-purple-900/40 text-purple-200 shadow-sm border border-purple-500/20' : 'text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  <Coins className="w-4 h-4" /> Coin
-                </button>
-                <button
-                  onClick={() => {
-                    setMode('dice');
-                    setResults(null);
-                  }}
-                  className={`flex-1 flex items-center justify-center gap-2 py-2.5 rounded-lg text-sm font-semibold transition-all ${
-                    mode === 'dice' ? 'bg-purple-900/40 text-purple-200 shadow-sm border border-purple-500/20' : 'text-slate-500 hover:text-slate-300'
-                  }`}
-                >
-                  <Dices className="w-4 h-4" /> Dice
-                </button>
-              </div>
-            </div>
+        {/* Interactive Input Studio */}
+        <SequenceInputStudio
+          mode={mode}
+          onModeChange={handleModeChange}
+          inputString={inputString}
+          onInputChange={handleInputChange}
+          simRuns={simRuns}
+          onSimRunsChange={setSimRuns}
+          isAnalyzing={isAnalyzing}
+          onAnalyze={handleAnalyze}
+          onGenerateTrueRng={handleGenerateTrueRng}
+          wasTrueRng={wasTrueRng}
+          error={error}
+        />
 
-            <div>
-              <label className="block text-sm font-medium text-slate-300 font-display mb-3 ml-1">Simulation Runs</label>
-              <div className="relative group">
-                <Settings className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-500 group-focus-within:text-purple-400 transition-colors" />
-                <input
-                  type="number"
-                  min="100"
-                  max="10000"
-                  value={simRuns}
-                  onChange={(e) => setSimRuns(Math.min(10000, Math.max(100, parseInt(e.target.value) || 1000)))}
-                  className="w-full pl-11 pr-4 py-3 bg-slate-950/50 border border-white/10 rounded-xl focus:ring-2 focus:ring-purple-500/50 focus:border-purple-500/50 outline-none transition-all font-medium text-slate-200"
-                />
-              </div>
-              <p className="text-xs text-slate-500 mt-2 ml-1 font-medium leading-relaxed">Default 1,000. Use 10,000 for smooth precision curves.</p>
-            </div>
-            
-            <div className="mt-auto pt-6">
-              <button
-                onClick={handleAnalyze}
-                disabled={isAnalyzing || inputString.length < 10}
-                className="w-full flex items-center justify-center gap-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 disabled:from-slate-800 disabled:to-slate-800 disabled:text-slate-500 text-white py-4 rounded-xl font-bold transition-all shadow-[0_0_20px_rgba(147,51,234,0.15)] hover:shadow-[0_0_25px_rgba(147,51,234,0.3)] active:scale-[0.98] border border-white/10"
+        {/* Results / Analysis Stage */}
+        <div ref={resultsRef}>
+          <AnimatePresence mode="wait">
+            {isAnalyzing && (
+              <motion.div
+                key="analyzing-state"
+                initial={{ opacity: 0, scale: 0.97 }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: 1.02 }}
+                transition={{ duration: 0.35 }}
+                className="flex flex-col items-center justify-center py-24 space-y-8"
               >
-                {isAnalyzing ? (
+                <div className="relative flex items-center justify-center w-44 h-44">
                   <motion.div
                     animate={{ rotate: 360 }}
-                    transition={{ repeat: Infinity, duration: 1, ease: "linear" }}
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                  </motion.div>
-                ) : (
-                  <BarChart2 className="w-4 h-4" />
-                )}
-                {isAnalyzing ? 'Consulting the Oracle...' : 'Analyze Sequence'}
-              </button>
-            </div>
-            
-            <AnimatePresence>
-              {error && (
-                <motion.div 
-                  initial={{ opacity: 0, height: 0 }}
-                  animate={{ opacity: 1, height: 'auto' }}
-                  exit={{ opacity: 0, height: 0 }}
-                  className="p-4 bg-red-950/40 text-red-200 text-sm rounded-xl border border-red-900/50 flex items-start gap-3 mt-4"
-                >
-                  <AlertCircle className="w-5 h-5 shrink-0 mt-0.5 text-red-400" />
-                  <p className="font-medium shadow-sm">{error}</p>
-                </motion.div>
-              )}
-            </AnimatePresence>
-          </div>
-
-          {/* Text Area */}
-          <div className="lg:col-span-2 flex flex-col group h-full relative">
-            <div className="absolute -inset-1 bg-gradient-to-r from-purple-500/20 to-indigo-500/20 rounded-[2rem] blur-xl opacity-0 group-focus-within:opacity-100 transition-opacity duration-500"></div>
-            <div className="flex-1 bg-slate-900/40 backdrop-blur-md p-6 md:p-8 rounded-3xl shadow-sm border border-white/10 flex flex-col focus-within:border-purple-500/50 transition-all relative">
-              <label className="text-sm font-medium font-display text-slate-300 mb-4 flex items-center justify-between ml-1">
-                <span>The Cipher</span>
-                <span className={`text-[11px] px-3 py-1 rounded-full font-bold uppercase tracking-wider ${
-                  inputString.length >= 10 ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                }`}>
-                  {inputString.length} / 10 min chars
-                </span>
-              </label>
-              <textarea
-                value={inputString}
-                onChange={(e) => setInputString(e.target.value)}
-                placeholder={mode === 'coin' 
-                  ? "Commune with the void. Enter any two characters (e.g., HTHT, 0101, xoxo)... Let your mind drift away from patterns..." 
-                  : "Cast the runes. Type numbers 1 through 6. Don't think too hard, let chaos guide your hand..."}
-                className="flex-1 w-full min-h-[250px] p-5 bg-slate-950/50 border border-transparent rounded-2xl focus:ring-1 focus:ring-purple-500/50 focus:bg-purple-950/20 outline-none transition-all font-mono text-slate-200 resize-none text-base md:text-lg leading-relaxed placeholder:text-slate-600/70"
-                spellCheck="false"
-              />
-            </div>
-          </div>
-        </motion.div>
-
-        {/* Results Section */}
-        <AnimatePresence mode="wait">
-          {isAnalyzing && (
-            <motion.div
-              key="analyzing-state"
-              initial={{ opacity: 0, scale: 0.95 }}
-              animate={{ opacity: 1, scale: 1 }}
-              exit={{ opacity: 0, scale: 1.05 }}
-              transition={{ duration: 0.5 }}
-              className="flex flex-col items-center justify-center py-32 space-y-8 mt-12"
-            >
-              <div className="relative flex items-center justify-center">
-                {/* Outer aura */}
-                <motion.div
-                  animate={{ scale: [1, 1.2, 1], opacity: [0.2, 0.4, 0.2] }}
-                  transition={{ duration: 3, repeat: Infinity, ease: "easeInOut" }}
-                  className="absolute bg-purple-500/20 rounded-full blur-3xl w-64 h-64 pointer-events-none"
-                />
-                
-                {/* Orbiting rings */}
-                <motion.div
-                  animate={{ rotate: 360 }}
-                  transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
-                  className="w-40 h-40 rounded-full border border-purple-500/20 border-t-purple-400 absolute"
-                />
-                <motion.div
-                  animate={{ rotate: -360 }}
-                  transition={{ duration: 3, repeat: Infinity, ease: "linear" }}
-                  className="w-32 h-32 rounded-full border border-indigo-500/20 border-b-indigo-400 absolute"
-                />
-                <motion.div
-                  animate={{ rotate: 360, scale: [1, 1.05, 1] }}
-                  transition={{ duration: 5, repeat: Infinity, ease: "easeInOut" }}
-                  className="w-24 h-24 rounded-full border border-teal-500/20 border-r-teal-400 absolute shadow-[0_0_15px_rgba(45,212,191,0.2)]"
-                />
-                
-                <Activity className="w-10 h-10 text-purple-300 drop-shadow-[0_0_15px_rgba(168,85,247,0.8)] relative z-10" />
-              </div>
-
-              <div className="flex flex-col items-center gap-3 mt-8">
-                <h3 className="text-xl font-display font-medium text-purple-200 tracking-[0.3em] uppercase drop-shadow-sm">
-                  Consulting the Oracle
-                </h3>
-                <div className="flex items-center gap-3 font-mono text-xs text-indigo-400/70">
-                  <motion.span animate={{ opacity: [0.3, 1, 0.3] }} transition={{ duration: 2, repeat: Infinity, delay: 0 }}>Extracting entropy</motion.span>
-                  <span className="text-purple-900/50">•</span>
-                  <motion.span animate={{ opacity: [0.3, 1, 0.3] }} transition={{ duration: 2, repeat: Infinity, delay: 0.6 }}>Tracing sequences</motion.span>
-                  <span className="text-purple-900/50">•</span>
-                  <motion.span animate={{ opacity: [0.3, 1, 0.3] }} transition={{ duration: 2, repeat: Infinity, delay: 1.2 }}>Unveiling bias</motion.span>
+                    transition={{ duration: 4.5, repeat: Infinity, ease: 'linear' }}
+                    className="w-44 h-44 rounded-full border border-purple-500/20 border-t-purple-400 absolute"
+                  />
+                  <motion.div
+                    animate={{ rotate: -360 }}
+                    transition={{ duration: 3.2, repeat: Infinity, ease: 'linear' }}
+                    className="w-36 h-36 rounded-full border border-indigo-500/20 border-b-indigo-400 absolute"
+                  />
+                  <motion.div
+                    animate={{ rotate: 360 }}
+                    transition={{ duration: 5.5, repeat: Infinity, ease: 'linear' }}
+                    className="w-28 h-28 rounded-full border border-teal-500/20 border-r-teal-400 absolute"
+                  />
+                  <MrRandomLogo size="md" animated />
                 </div>
-              </div>
-            </motion.div>
-          )}
 
-          {!isAnalyzing && results && (
-            <motion.div 
-              key="results-state"
-              initial={{ opacity: 0, y: 40 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 20 }}
-              transition={{ duration: 0.5 }}
-              className="space-y-10 pb-16 pt-12"
-            >
-              <div className="flex items-center gap-6">
-                <div className="h-px bg-gradient-to-r from-transparent to-purple-500/50 flex-1"></div>
-                <h2 className="text-xs font-medium font-display tracking-[0.3em] text-purple-300/80 uppercase">Revelation</h2>
-                <div className="h-px bg-gradient-to-l from-transparent to-purple-500/50 flex-1"></div>
-              </div>
-
-              {/* Verdict Box */}
-              <motion.div 
-                initial={{ opacity: 0, scale: 0.98 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ type: "spring", bounce: 0.4, delay: 0.1 }}
-                className={`p-8 md:p-10 rounded-[2rem] border border-white/10 backdrop-blur-md shadow-[0_4px_30px_rgba(0,0,0,0.1)] ${getVerdictStyle(results.verdict)}`}
-              >
-                <h3 className="text-sm font-bold font-display mb-4 uppercase tracking-widest flex items-center gap-2 opacity-80">
-                  <Info className="w-4 h-4" /> The Oracle Speaks
-                </h3>
-                <p className="text-2xl md:text-3xl font-medium font-display leading-snug tracking-tight shadow-sm text-balance text-slate-200">{results.verdict}</p>
+                <div className="flex flex-col items-center gap-2.5 text-center">
+                  <h2 className="text-xl font-display font-medium text-purple-100">
+                    Mr. Random is inspecting your sequence
+                  </h2>
+                  <div className="flex flex-wrap items-center justify-center gap-3 font-mono text-xs text-indigo-300/80">
+                    <motion.span
+                      animate={{ opacity: [0.35, 1, 0.35] }}
+                      transition={{ duration: 1.4, repeat: Infinity, delay: 0 }}
+                    >
+                      Running {simRuns.toLocaleString()} Monte Carlo trials
+                    </motion.span>
+                    <span className="text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <motion.span
+                      animate={{ opacity: [0.35, 1, 0.35] }}
+                      transition={{ duration: 1.4, repeat: Infinity, delay: 0.35 }}
+                    >
+                      Checking Markov transitions
+                    </motion.span>
+                    <span className="text-slate-600" aria-hidden="true">
+                      ·
+                    </span>
+                    <motion.span
+                      animate={{ opacity: [0.35, 1, 0.35] }}
+                      transition={{ duration: 1.4, repeat: Infinity, delay: 0.7 }}
+                    >
+                      Measuring autocorrelation
+                    </motion.span>
+                  </div>
+                </div>
               </motion.div>
+            )}
 
-              {/* Extra Statistics */}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-                <StatCard 
-                  title="Shannon Entropy"
-                  description="Measures overall ratio unpredictability."
-                  detailedExplanation="Shannon Entropy quantifies the fundamental unpredictability of your sequence. In true randomness, the distribution of characters will be slightly uneven by chance, yielding an entropy near, but rarely exactly, perfection. Humans often try to balance out their inputs too perfectly, which results in a suspiciously high and artificial entropy score."
-                  value={results.user.entropy.toFixed(3)}
-                  expected={results.simulations.averages.entropy}
-                  valueColor="text-teal-400 drop-shadow-[0_0_8px_rgba(45,212,191,0.5)]"
-                  delay={0.2}
-                />
-
-                <StatCard 
-                  title="Bigram Entropy"
-                  description="Analyzes pairs. Uncovers if you favored alternations."
-                  detailedExplanation="Bigram Entropy analyzes pairs of consecutive outcomes (e.g., HT, TH). Humans intuitively avoid repeating the same choice (like HH or TT) because it doesn't 'feel' random enough. This leads to an observable bias towards alternating between choices. A lower score here indicates you fell into predictable two-step patterns."
-                  value={results.user.bigramEntropy.toFixed(3)}
-                  expected={results.simulations.averages.bigramEntropy}
-                  valueColor="text-indigo-400 drop-shadow-[0_0_8px_rgba(129,140,248,0.5)]"
-                  delay={0.3}
-                />
-
-                {results.mode === 'dice' ? (
-                  <StatCard 
-                    title="Value Skewness"
-                    description="Measures asymmetry towards low or high numbers."
-                    detailedExplanation="Skewness detects if your distribution leans toward one end of the spectrum. A perfectly random die has a skewness around zero. If your subconscious favored lower numbers (1-2) or higher numbers (5-6) instead of a natural spread, this metric highlights that asymmetry."
-                    value={results.user.skewness.toFixed(3)}
-                    expected={"~0"}
-                    valueColor="text-purple-400 drop-shadow-[0_0_8px_rgba(192,132,252,0.5)]"
-                    delay={0.4}
-                  />
-                ) : (
-                  <StatCard 
-                    title="LZ Complexity"
-                    description="Count of unique non-repeating sub-patterns."
-                    detailedExplanation="Lempel-Ziv (LZ) Complexity counts how many truly novel, never-before-seen subsequences emerge as you type. True randomness constantly generates weird, unique strings. The human brain, under pressure, resorts to recycling the same mental 'blocks' of characters. A low LZ score means you were effectively repeating yourself."
-                    value={results.user.lzComplexity}
-                    expected={results.simulations.averages.lzComplexity}
-                    valueColor="text-rose-400 drop-shadow-[0_0_8px_rgba(251,113,133,0.5)]"
-                    delay={0.4}
-                  />
-                )}
-              </div>
-
-              {/* Visualizations Grid */}
-              <motion.div 
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ delay: 0.6 }}
-                className="grid grid-cols-1 md:grid-cols-2 gap-6"
+            {!isAnalyzing && results && (
+              <motion.div
+                key="results-state"
+                initial={{ opacity: 0, y: 24 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 12 }}
+                transition={{ duration: 0.4 }}
+                className="space-y-10 pb-16 pt-4"
               >
-                
-                {/* Timeline chart */}
-                <div className="md:col-span-2 bg-slate-900/40 backdrop-blur-md p-8 md:p-10 rounded-[2rem] border border-white/10 flex flex-col">
-                  <div className="mb-8">
-                    <h4 className="text-xl font-display font-medium text-slate-200 mb-3">Cumulative Drift Over Time</h4>
+                {/* Section Divider */}
+                <div className="flex items-center gap-5">
+                  <div className="h-px bg-gradient-to-r from-transparent via-purple-500/40 to-purple-500/40 flex-1" />
+                  <span className="text-xs font-display tracking-widest text-purple-200/80">
+                    Forensic Dossier · {results.user.length} Entries ·{' '}
+                    {results.simRuns.toLocaleString()} Simulations
+                  </span>
+                  <div className="h-px bg-gradient-to-l from-transparent via-purple-500/40 to-purple-500/40 flex-1" />
+                </div>
+
+                {/* Primary Verdict + 5-Axis Radar Profile */}
+                {(() => {
+                  const visual = getClassificationVisual(results.classification);
+                  const VerdictIcon = visual.Icon;
+                  return (
+                    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      {/* Verdict & Detected Tells */}
+                      <div
+                        className={`lg:col-span-7 p-7 md:p-9 rounded-3xl border backdrop-blur-md flex flex-col justify-between gap-6 ${visual.container}`}
+                      >
+                        <div className="space-y-4">
+                          <div className="flex flex-wrap items-center justify-between gap-4">
+                            <div className={`inline-flex items-center gap-2 text-sm font-semibold ${visual.label}`}>
+                              <VerdictIcon className="w-4 h-4 shrink-0" />
+                              <span>{results.classification}</span>
+                              {wasTrueRng && (
+                                <span className="text-slate-400 font-mono text-xs font-normal">
+                                  · True Crypto RNG Sample
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="text-right">
+                              <div className="text-[11px] font-mono text-slate-400">
+                                Randomness Plausibility
+                              </div>
+                              <div className={`text-3xl font-mono font-bold tabular-nums ${visual.score}`}>
+                                {results.overallScore}
+                                <span className="text-base font-normal text-slate-400">/100</span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <p className="text-xl md:text-2xl font-display font-medium leading-snug text-slate-100 text-balance">
+                            {results.verdict}
+                          </p>
+                        </div>
+
+                        {/* Forensic Tells List */}
+                        <div className="space-y-3 pt-4 border-t border-white/10">
+                          <h3 className="text-xs font-medium text-slate-400">
+                            Key Statistical Findings
+                          </h3>
+                          <div className="space-y-2.5">
+                            {results.tells.map((tell) => {
+                              const iconColor =
+                                tell.severity === 'bias'
+                                  ? 'text-rose-400'
+                                  : tell.severity === 'caution'
+                                    ? 'text-amber-300'
+                                    : 'text-emerald-400';
+                              const TellIcon =
+                                tell.severity === 'bias'
+                                  ? ShieldAlert
+                                  : tell.severity === 'caution'
+                                    ? AlertTriangle
+                                    : CheckCircle2;
+
+                              return (
+                                <div key={tell.id} className="flex items-start gap-3">
+                                  <TellIcon className={`w-4 h-4 shrink-0 mt-0.5 ${iconColor}`} />
+                                  <div className="space-y-0.5">
+                                    <div className="flex flex-wrap items-baseline gap-x-2 text-sm">
+                                      <span className="font-semibold text-slate-100">
+                                        {tell.title}
+                                      </span>
+                                      <span className="text-xs font-mono text-slate-400 tabular-nums">
+                                        {tell.metricTag}
+                                      </span>
+                                    </div>
+                                    <p className="text-xs text-slate-400 leading-relaxed">
+                                      {tell.detail}
+                                    </p>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* 5-Axis Radar Profile */}
+                      <div className="lg:col-span-5 bg-slate-900/45 backdrop-blur-md p-7 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div>
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1">
+                            Randomness Fingerprint
+                          </h3>
+                          <p className="text-xs text-slate-400 leading-relaxed">
+                            Five independent plausibility axes calibrated against your{' '}
+                            {results.simRuns.toLocaleString()} Monte Carlo simulations.
+                          </p>
+                        </div>
+                        <div className="my-auto pt-3">
+                          <RandomnessRadarChart dimensions={results.radarDimensions} />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* 6 Core Statistical Metric Cards */}
+                <section className="space-y-4">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h2 className="text-xl font-display font-medium text-slate-100">
+                      Core Statistical Metrics
+                    </h2>
+                    <p className="text-xs text-slate-400">
+                      Click the info button on any card for mathematical context and bias intuition.
+                    </p>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+                    {/* 1. Lag-1 Autocorrelation */}
+                    <StatCard
+                      title="Lag-1 Autocorrelation"
+                      description="Detects Gambler's Fallacy and repeat avoidance."
+                      detailedExplanation="Measures whether your next choice depends on the one you just made. True randomness centers near 0. Negative values expose alternation bias (switching too often after a symbol because repeats don't feel random). Positive values indicate sticky clustering."
+                      formulaHint={`Repeat rate: ${(results.user.repeatRate * 100).toFixed(1)}% vs ${(results.user.expectedRepeatRate * 100).toFixed(1)}% expected`}
+                      value={`${results.user.lag1Autocorr >= 0 ? '+' : ''}${results.user.lag1Autocorr.toFixed(3)}`}
+                      expected={results.simulations.averages.lag1Autocorr}
+                      statusLabel={`Repeat rate ${(results.user.repeatRate * 100).toFixed(0)}% · ${results.percentiles.lag1Autocorr}th %ile`}
+                      statusTone={getPercentileTone(results.percentiles.lag1Autocorr)}
+                      valueColor="text-amber-300"
+                      delay={0.05}
+                    />
+
+                    {/* 2. Wald-Wolfowitz Runs Test */}
+                    <StatCard
+                      title="Wald-Wolfowitz Runs Z"
+                      description="Tests sequential independence of streaks."
+                      detailedExplanation="Compares your total number of unbroken runs against the exact mathematical distribution for an independent sequence. Large positive Z means you broke up streaks too early (hyper-alternation); large negative Z means you forced long artificial blocks."
+                      formulaHint={`Runs: ${results.user.runsTest.runs} vs ${results.user.runsTest.expectedRuns.toFixed(1)} expected (p = ${results.user.runsTest.pValue.toFixed(3)})`}
+                      value={`${results.user.runsTest.zScore >= 0 ? '+' : ''}${results.user.runsTest.zScore.toFixed(2)}`}
+                      expected="0.00"
+                      statusLabel={`p = ${results.user.runsTest.pValue.toFixed(3)} · ${
+                        results.user.runsTest.pValue < 0.05
+                          ? 'Significant anomaly'
+                          : 'Consistent with chance'
+                      }`}
+                      statusTone={
+                        results.user.runsTest.pValue < 0.05
+                          ? 'bias'
+                          : results.user.runsTest.pValue < 0.15
+                            ? 'caution'
+                            : 'normal'
+                      }
+                      valueColor="text-indigo-300"
+                      delay={0.1}
+                    />
+
+                    {/* 3. Chi-Square Fairness */}
+                    <StatCard
+                      title="Chi-Square Goodness of Fit"
+                      description="Flags skewed favorites or uncanny over-balancing."
+                      detailedExplanation="Evaluates how far your outcome counts drift from uniform expectation. A very low p-value (< 0.05) reveals favorite-outcome bias. Conversely, an eerily high p-value (> 0.94) often reveals human 'mental accounting'—trying too hard to keep totals equal."
+                      formulaHint={`df = ${results.user.chiSquare.df} · p-value = ${results.user.chiSquare.pValue.toFixed(3)}`}
+                      value={results.user.chiSquare.stat.toFixed(2)}
+                      expected={results.simulations.averages.chiSquareStat}
+                      statusLabel={`p = ${results.user.chiSquare.pValue.toFixed(3)} · ${
+                        results.user.chiSquare.pValue < 0.05
+                          ? 'Skewed balance'
+                          : results.user.length >= 24 && results.user.chiSquare.pValue > 0.94
+                            ? 'Suspiciously even'
+                            : 'Natural wobble'
+                      }`}
+                      statusTone={
+                        results.user.chiSquare.pValue < 0.05
+                          ? 'bias'
+                          : results.user.length >= 24 && results.user.chiSquare.pValue > 0.94
+                            ? 'caution'
+                            : 'normal'
+                      }
+                      valueColor="text-purple-300"
+                      delay={0.15}
+                    />
+
+                    {/* 4. Shannon Entropy */}
+                    <StatCard
+                      title="Shannon Entropy"
+                      description="Information density across symbol proportions."
+                      detailedExplanation="Quantifies overall symbol unpredictability in bits. Because true random samples naturally drift slightly off-center, their entropy usually lands just below the theoretical ceiling. Humans who over-balance counts often hit suspiciously perfect entropy."
+                      formulaHint={`Theoretical max: ${results.user.maxTheoreticalEntropy.toFixed(3)} bits`}
+                      value={results.user.entropy.toFixed(3)}
+                      expected={results.simulations.averages.entropy}
+                      statusLabel={`${results.percentiles.entropy}th Monte Carlo percentile`}
+                      statusTone={
+                        results.percentiles.entropy < 8
+                          ? 'bias'
+                          : results.percentiles.entropy > 95 && results.user.length >= 24
+                            ? 'caution'
+                            : 'normal'
+                      }
+                      valueColor="text-teal-300"
+                      delay={0.2}
+                    />
+
+                    {/* 5. Bigram Entropy */}
+                    <StatCard
+                      title="Bigram Entropy"
+                      description="Measures unpredictability of consecutive pairs."
+                      detailedExplanation="Evaluates how evenly all consecutive pairs (like HH, HT, TH, TT) appear. Even when your single-symbol ratio looks fair, avoiding repeats or favoring certain transitions collapses bigram entropy below true random expectations."
+                      formulaHint={`Theoretical max: ${results.user.maxTheoreticalBigramEntropy.toFixed(3)} bits`}
+                      value={results.user.bigramEntropy.toFixed(3)}
+                      expected={results.simulations.averages.bigramEntropy}
+                      statusLabel={`${results.percentiles.bigramEntropy}th Monte Carlo percentile`}
+                      statusTone={getPercentileTone(results.percentiles.bigramEntropy)}
+                      valueColor="text-sky-300"
+                      delay={0.25}
+                    />
+
+                    {/* 6. Lempel-Ziv Complexity */}
+                    <StatCard
+                      title="Lempel-Ziv Complexity"
+                      description="Unique non-repeating mental sub-patterns."
+                      detailedExplanation="Counts how many novel, never-before-seen subsequence phrases emerge as the sequence unfolds. Real chance constantly invents messy new combinations; under pressure, human working memory recycles the same short blocks, lowering LZ complexity."
+                      formulaHint="Based on LZ76 dictionary parsing (higher = less compressible)"
+                      value={results.user.lzComplexity}
+                      expected={results.simulations.averages.lzComplexity}
+                      statusLabel={`${results.percentiles.lz}th Monte Carlo percentile`}
+                      statusTone={getPercentileTone(results.percentiles.lz)}
+                      valueColor="text-rose-300"
+                      delay={0.3}
+                    />
+                  </div>
+                </section>
+
+                {/* Forensic Sequence Tape Spotlight */}
+                <section className="bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
+                  <div className="mb-5">
+                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
+                      Sequence Forensic Tape
+                    </h3>
+                    <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
+                      Inspect your exact input stream with automated spotlights on your longest identical streak, rapid alternation chains, and most recycled mental motifs.
+                    </p>
+                  </div>
+                  <SequenceRibbon
+                    sequence={results.user.sequence}
+                    labels={results.user.labels}
+                    mode={results.mode}
+                    maxStreakRange={results.user.maxStreakRange}
+                    alternationZones={results.user.alternationZones}
+                    topMotifs={results.user.topMotifs}
+                  />
+                </section>
+
+                {/* Markov Transitions & Multi-Lag Autocorrelation */}
+                <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Markov Transition Matrix
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        Shows what you chose immediately after each symbol. Notice the dashed diagonal—humans consistently under-populate repeat cells.
+                      </p>
+                    </div>
+                    <TransitionMatrixChart
+                      counts={results.user.transitionCounts}
+                      probs={results.user.transitionProbs}
+                      labels={results.user.labels}
+                      mode={results.mode}
+                    />
+                  </div>
+
+                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Multi-Lag Autocorrelation
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        Checks whether entries correlate with symbols 1 to 6 steps earlier. Catches both immediate switch habits (Lag 1) and rhythmic loops (Lag 3–5).
+                      </p>
+                    </div>
+                    <AutocorrelationChart
+                      autocorrelations={results.user.autocorrelations}
+                      sequenceLength={results.user.length}
+                    />
+                  </div>
+                </section>
+
+                {/* Cumulative Drift & Random Walk Timeline */}
+                <section className="bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
+                  <div className="mb-6">
+                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
+                      Cumulative Drift &amp; Random Walk
+                    </h3>
                     <p className="text-sm text-slate-400 max-w-4xl leading-relaxed">
-                      Tracks how your overall average shifted as you progressed. Humans often "over-correct" if they feel they've strayed too far from the center, leading to a line that hugs the expected center far tighter than the natural 95% randomness funnel allows.
+                      Tracks how your running average or cumulative random walk evolved over time. True chance wanders freely within the 95% envelope; humans often steer nervously back toward center whenever they drift.
                     </p>
                   </div>
-                  <div className="flex-1 min-h-[300px] w-full">
-                    <RunningMeanChart 
-                      data={results.user.runningMeans} 
-                      mode={results.mode} 
+                  <RunningMeanChart
+                    data={results.user.runningMeans}
+                    cumulativeWalk={results.user.cumulativeWalk}
+                    mode={results.mode}
+                  />
+                </section>
+
+                {/* Monte Carlo Distribution Comparisons */}
+                <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                  {/* Shifts Histogram */}
+                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Monte Carlo: State Shifts
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        You recorded{' '}
+                        <strong className="text-indigo-300 font-mono tabular-nums">
+                          {results.user.shifts}
+                        </strong>{' '}
+                        shifts ({results.percentiles.shifts}th percentile; simulated avg{' '}
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {results.simulations.averages.shifts}
+                        </span>
+                        ).
+                      </p>
+                    </div>
+                    <HistogramChart
+                      data={results.simulations.shiftData}
+                      userValue={results.user.shifts}
+                      expectedValue={results.simulations.averages.shifts}
+                      color="fill-indigo-500/45"
+                      lineColor="stroke-indigo-300"
+                      heightOverride={235}
+                      unitLabel=" shifts"
                     />
                   </div>
-                </div>
 
-                {/* Shifts Histogram */}
-                <div className="bg-slate-900/40 backdrop-blur-md p-8 md:p-10 flex flex-col rounded-[2rem] border border-white/10">
-                  <h4 className="text-lg font-display font-medium text-slate-200 mb-2">Frequency of Shifts</h4>
-                  <p className="text-sm text-slate-400 mb-8 leading-relaxed">
-                    How often the value changes. You had <strong className="text-indigo-400 bg-indigo-900/50 border border-indigo-500/30 px-2 py-0.5 rounded font-black">{results.user.shifts}</strong> shifts ({results.percentiles.shifts}th percentile).
-                  </p>
-                  <HistogramChart 
-                    data={results.simulations.shiftData} 
-                    userValue={results.user.shifts} 
-                    expectedValue={results.simulations.averages.shifts}
-                    color="fill-indigo-900/50"
-                    lineColor="stroke-indigo-400"
-                    heightOverride={250}
-                  />
-                </div>
-
-                {/* Streaks Histogram */}
-                <div className="bg-slate-900/40 backdrop-blur-md flex flex-col p-8 md:p-10 rounded-[2rem] border border-white/10">
-                  <h4 className="text-lg font-display font-medium text-slate-200 mb-2">Maximum Streak Length</h4>
-                  <p className="text-sm text-slate-400 mb-8 leading-relaxed">
-                    Longest run of identical values. Your max was <strong className="text-teal-400 bg-teal-900/50 border border-teal-500/30 px-2 py-0.5 rounded font-black">{results.user.maxStreak}</strong> ({results.percentiles.streaks}th percentile).
-                  </p>
-                  <HistogramChart 
-                    data={results.simulations.streakData} 
-                    userValue={results.user.maxStreak}
-                    expectedValue={results.simulations.averages.maxStreak}
-                    color="fill-teal-900/50"
-                    lineColor="stroke-teal-400"
-                    heightOverride={250}
-                  />
-                </div>
-
-                {/* LZ Complexity Histogram */}
-                <div className="bg-slate-900/40 backdrop-blur-md p-8 md:p-10 rounded-[2rem] border border-white/10 md:col-span-2">
-                  <h4 className="text-xl font-display font-medium text-slate-200 mb-3">Lempel-Ziv Complexity Distribution</h4>
-                  <p className="text-sm text-slate-400 mb-8 max-w-4xl leading-relaxed">
-                    This shows how many unique block patterns the simulation generated compared to your input. A lower score means you subconsciously reused patterns heavily.
-                  </p>
-                  <HistogramChart 
-                    data={results.simulations.lzData} 
-                    userValue={results.user.lzComplexity}
-                    expectedValue={results.simulations.averages.lzComplexity}
-                    color="fill-rose-900/50"
-                    lineColor="stroke-rose-400"
-                    heightOverride={280}
-                  />
-                </div>
-
-                {/* Run Lengths Distribution */}
-                <div className="md:col-span-2 bg-slate-900/40 backdrop-blur-md p-8 md:p-10 rounded-[2rem] border border-white/10">
-                  <h4 className="text-xl font-display font-medium text-slate-200 mb-3">Sequence Lengths Distribution</h4>
-                  <p className="text-sm text-slate-400 mb-8 max-w-4xl leading-relaxed">
-                    Comparing exactly how many short vs long streaks you naturally produced compared to the simulation expectation.
-                  </p>
-                  <RunLengthChart 
-                    userRuns={results.user.runLengths} 
-                    expectedRuns={results.simulations.averages.expectedRunLengths} 
-                  />
-                </div>
-
-                {/* Dice Frequencies */}
-                {results.mode === 'dice' && (
-                  <div className="md:col-span-2 bg-slate-900/40 backdrop-blur-md p-8 md:p-10 rounded-[2rem] border border-white/10">
-                    <h4 className="text-xl font-display font-medium text-slate-200 mb-3">Dice Value Distribution</h4>
-                    <p className="text-sm text-slate-400 mb-8 max-w-4xl leading-relaxed">
-                      Comparing your number frequencies against the mathematical expectation.
-                    </p>
-                    <DiceBarChart 
-                      userFreq={results.user.frequencies} 
-                      simFreq={results.simulations.averages.frequencies} 
+                  {/* Streaks Histogram */}
+                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Monte Carlo: Maximum Streak
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        Your longest unbroken run was{' '}
+                        <strong className="text-teal-300 font-mono tabular-nums">
+                          {results.user.maxStreak}
+                        </strong>{' '}
+                        ({results.percentiles.streaks}th percentile; simulated avg{' '}
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {results.simulations.averages.maxStreak}
+                        </span>
+                        ).
+                      </p>
+                    </div>
+                    <HistogramChart
+                      data={results.simulations.streakData}
+                      userValue={results.user.maxStreak}
+                      expectedValue={results.simulations.averages.maxStreak}
+                      color="fill-teal-500/45"
+                      lineColor="stroke-teal-300"
+                      heightOverride={235}
+                      unitLabel=" in a row"
                     />
                   </div>
+
+                  {/* LZ Complexity Histogram */}
+                  <div className="lg:col-span-2 bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
+                    <div className="mb-6">
+                      <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
+                        Monte Carlo: Lempel-Ziv Complexity
+                      </h3>
+                      <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
+                        Your sequence parsed into{' '}
+                        <strong className="text-rose-300 font-mono tabular-nums">
+                          {results.user.lzComplexity}
+                        </strong>{' '}
+                        unique phrases ({results.percentiles.lz}th percentile vs simulated avg{' '}
+                        <span className="font-mono text-slate-300 tabular-nums">
+                          {results.simulations.averages.lzComplexity}
+                        </span>
+                        ). Falling into the left tail reveals unconscious repetition.
+                      </p>
+                    </div>
+                    <HistogramChart
+                      data={results.simulations.lzData}
+                      userValue={results.user.lzComplexity}
+                      expectedValue={results.simulations.averages.lzComplexity}
+                      color="fill-rose-500/40"
+                      lineColor="stroke-rose-300"
+                      heightOverride={250}
+                      unitLabel=" phrases"
+                    />
+                  </div>
+                </section>
+
+                {/* Outcome Frequency & Run Lengths */}
+                <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+                  <div className="lg:col-span-5 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Outcome Frequency Balance
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        Observed counts versus fair mathematical expectation.
+                        {results.mode === 'dice' && (
+                          <span className="block mt-1 font-mono text-xs text-purple-300 tabular-nums">
+                            Value Skewness: {results.user.skewness >= 0 ? '+' : ''}
+                            {results.user.skewness.toFixed(3)} (ideal ~0.000)
+                          </span>
+                        )}
+                      </p>
+                    </div>
+                    <OutcomeDistributionChart
+                      userFreq={results.user.frequencies}
+                      simFreq={results.simulations.averages.frequencies}
+                      labels={results.user.labels}
+                      mode={results.mode}
+                    />
+                  </div>
+
+                  <div className="lg:col-span-7 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                    <div className="mb-6">
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
+                        Run-Length Distribution
+                      </h3>
+                      <p className="text-sm text-slate-400 leading-relaxed">
+                        Exact breakdown of how many singletons (Len 1), doubles (Len 2), triples (Len 3), and longer clumps you produced versus true random expectation.
+                      </p>
+                    </div>
+                    <RunLengthChart
+                      userRuns={results.user.runLengths}
+                      expectedRuns={results.simulations.averages.expectedRunLengths}
+                    />
+                  </div>
+                </section>
+
+                {/* Recent Session Rounds + Quick Reset */}
+                {history.length > 0 && (
+                  <section className="bg-slate-900/35 backdrop-blur-md p-6 md:p-7 rounded-3xl border border-white/8">
+                    <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+                      <h3 className="text-base font-display font-medium text-slate-200">
+                        Session History
+                      </h3>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInputString('');
+                          setResults(null);
+                          setWasTrueRng(false);
+                          window.scrollTo({ top: 0, behavior: 'smooth' });
+                        }}
+                        className="inline-flex items-center gap-1.5 text-xs font-medium text-purple-300 hover:text-purple-200 transition-colors whitespace-nowrap"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Try a New Sequence</span>
+                      </button>
+                    </div>
+
+                    <div className="divide-y divide-white/6">
+                      {history.map((item) => (
+                        <div
+                          key={item.id}
+                          className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs font-mono tabular-nums"
+                        >
+                          <div className="flex items-center gap-2.5 text-slate-300">
+                            <span className="text-slate-100 font-semibold">
+                              {item.mode === 'coin' ? 'Coin' : 'Dice'}
+                            </span>
+                            <span className="text-slate-600" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="text-slate-400">{item.length} entries</span>
+                            <span className="text-slate-600" aria-hidden="true">
+                              ·
+                            </span>
+                            <span className="text-slate-500 hidden sm:inline">
+                              {item.sequencePreview}
+                              {item.length > 14 ? '…' : ''}
+                            </span>
+                            {item.wasTrueRng && (
+                              <>
+                                <span className="text-slate-600" aria-hidden="true">
+                                  ·
+                                </span>
+                                <span className="text-teal-300">True RNG</span>
+                              </>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="text-slate-400">{item.classification}</span>
+                            <span
+                              className={`font-bold ${
+                                item.overallScore >= 72
+                                  ? 'text-emerald-300'
+                                  : item.overallScore >= 48
+                                    ? 'text-amber-300'
+                                    : 'text-rose-300'
+                              }`}
+                            >
+                              {item.overallScore}/100
+                            </span>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </section>
                 )}
               </motion.div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+            )}
+          </AnimatePresence>
+        </div>
       </div>
     </div>
   );

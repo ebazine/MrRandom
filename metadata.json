@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "Mr. Random",
+  "description": "Test whether you can fake true randomness against a Monte Carlo statistical forensics engine with interactive visualizations.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }
