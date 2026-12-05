@@ -25,6 +25,7 @@ interface SequenceInputStudioProps {
   onAnalyze: () => void;
   onGenerateTrueRng: () => void;
   wasTrueRng: boolean;
+  liveTimingCount: number;
   error: string;
 }
 
@@ -41,6 +42,7 @@ export const SequenceInputStudio: React.FC<SequenceInputStudioProps> = ({
   onAnalyze,
   onGenerateTrueRng,
   wasTrueRng,
+  liveTimingCount,
   error,
 }) => {
   const parsed = useMemo(() => parseInput(inputString, mode), [inputString, mode]);
@@ -258,6 +260,16 @@ export const SequenceInputStudio: React.FC<SequenceInputStudioProps> = ({
                     ·
                   </span>
                   <span className="text-teal-300">True RNG sample</span>
+                </>
+              )}
+              {!wasTrueRng && liveTimingCount >= 2 && (
+                <>
+                  <span className="text-slate-600" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="text-purple-300/90">
+                    Timing: {liveTimingCount} live taps
+                  </span>
                 </>
               )}
             </div>

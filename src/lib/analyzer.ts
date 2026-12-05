@@ -7,7 +7,15 @@ import {
   RadarDimension,
   ForensicTell,
   PatternMotif,
+  RunSegment,
+  RunLengthTrend,
+  KeystrokeSample,
 } from '../types';
+import {
+  computeLocalWindowVariance,
+  computeMaxReturnGap,
+  computeExtendedStats,
+} from './extendedTests';
 
 // --- Special Math Functions for Exact P-Values ---
 
@@ -209,6 +217,48 @@ function computeAutocorrelation(arr: number[], lag: number): number {
   return num / den;
 }
 
+/**
+ * Exact tie-corrected Spearman's rank correlation (rho) between chronological
+ * run order (0..m-1) and integer run lengths in O(m + maxLen) time.
+ * Positive rho => streaks grow longer over time (cognitive fatigue / late compensation).
+ * Negative rho => streaks shrink over time (late over-alternation).
+ */
+function computeRunOrderSpearmanRho(runLens: number[], maxLen: number): number {
+  const m = runLens.length;
+  if (m < 4) return 0;
+
+  const counts = new Int32Array(maxLen + 1);
+  for (let i = 0; i < m; i++) {
+    counts[runLens[i]]++;
+  }
+
+  const avgRank = new Float64Array(maxLen + 1);
+  let prefix = 0;
+  for (let len = 1; len <= maxLen; len++) {
+    const c = counts[len];
+    if (c > 0) {
+      avgRank[len] = prefix + (c + 1) / 2;
+      prefix += c;
+    }
+  }
+
+  const meanX = (m - 1) / 2;
+  const meanR = (m + 1) / 2;
+  let num = 0;
+  let denX = 0;
+  let denR = 0;
+  for (let i = 0; i < m; i++) {
+    const dx = i - meanX;
+    const dr = avgRank[runLens[i]] - meanR;
+    num += dx * dr;
+    denX += dx * dx;
+    denR += dr * dr;
+  }
+
+  if (denX === 0 || denR === 0) return 0;
+  return num / Math.sqrt(denX * denR);
+}
+
 // --- Full User Statistics Calculation ---
 
 export const calculateStats = (
@@ -232,6 +282,7 @@ export const calculateStats = (
     ? { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }
     : { 0: 0, 1: 0 };
   const runLengths: Record<string, number> = {};
+  const runSequence: RunSegment[] = [];
 
   frequencies[arr[0]]++;
 
@@ -240,6 +291,13 @@ export const calculateStats = (
     if (arr[i] !== arr[i - 1]) {
       shifts++;
       runLengths[currentStreak] = (runLengths[currentStreak] || 0) + 1;
+      runSequence.push({
+        runIndex: runSequence.length,
+        startIdx: currentStreakStart,
+        endIdx: i - 1,
+        length: currentStreak,
+        value: arr[i - 1],
+      });
       currentStreak = 1;
       currentStreakStart = i;
     } else {
@@ -251,6 +309,13 @@ export const calculateStats = (
     }
   }
   runLengths[currentStreak] = (runLengths[currentStreak] || 0) + 1;
+  runSequence.push({
+    runIndex: runSequence.length,
+    startIdx: currentStreakStart,
+    endIdx: n - 1,
+    length: currentStreak,
+    value: arr[n - 1],
+  });
 
   const repeatRate = n > 1 ? 1 - shifts / (n - 1) : 0;
   const expectedRepeatRate = isDice ? 1 / 6 : 0.5;
@@ -416,6 +481,48 @@ export const calculateStats = (
     alternationZones.push([altStart, n - 1]);
   }
 
+  // 11. Run-Length Trend Over Time (Stationarity / Fatigue & Late-Compensation Test)
+  const orderedRunLens = runSequence.map((r) => r.length);
+  const mRuns = orderedRunLens.length;
+  const spearmanRho = computeRunOrderSpearmanRho(orderedRunLens, maxStreak);
+
+  // OLS trend line y = intercept + slope * x (where x = 0..mRuns-1)
+  let slope = 0;
+  let intercept = mRuns > 0 ? n / mRuns : 1;
+  if (mRuns >= 2) {
+    const meanX = (mRuns - 1) / 2;
+    const meanY = orderedRunLens.reduce((acc, v) => acc + v, 0) / mRuns;
+    let sxy = 0;
+    let sxx = 0;
+    for (let i = 0; i < mRuns; i++) {
+      const dx = i - meanX;
+      sxy += dx * (orderedRunLens[i] - meanY);
+      sxx += dx * dx;
+    }
+    slope = sxx > 0 ? sxy / sxx : 0;
+    intercept = meanY - slope * meanX;
+  }
+
+  const splitAt = Math.max(1, Math.floor(mRuns / 2));
+  const earlySlice = orderedRunLens.slice(0, splitAt);
+  const lateSlice = orderedRunLens.slice(splitAt);
+  const earlyMean =
+    earlySlice.length > 0 ? earlySlice.reduce((a, b) => a + b, 0) / earlySlice.length : 1;
+  const lateMean =
+    lateSlice.length > 0 ? lateSlice.reduce((a, b) => a + b, 0) / lateSlice.length : earlyMean;
+  const expectedMeanRun = isDice ? 6 / 5 : 2.0;
+
+  const runLengthTrend: RunLengthTrend = {
+    spearmanRho,
+    slope,
+    intercept,
+    earlyMean,
+    lateMean,
+    expectedMeanRun,
+    pValue: 1, // populated empirically via Monte Carlo in analyzeData
+    direction: 'stationary',
+  };
+
   return {
     length: n,
     sequence: arr,
@@ -443,6 +550,8 @@ export const calculateStats = (
     transitionProbs,
     topMotifs,
     alternationZones,
+    runSequence,
+    runLengthTrend,
   };
 };
 
@@ -459,6 +568,7 @@ function calculateSimSample(arr: number[], currentMode: GameMode): SimSample {
   let maxStreak = 1;
   const freqArr = new Int32Array(kStates);
   const runLengths: Record<string, number> = {};
+  const orderedRunLens: number[] = [];
 
   freqArr[arr[0] - offset]++;
   let sum = arr[0];
@@ -470,6 +580,7 @@ function calculateSimSample(arr: number[], currentMode: GameMode): SimSample {
     if (v !== arr[i - 1]) {
       shifts++;
       runLengths[currentStreak] = (runLengths[currentStreak] || 0) + 1;
+      orderedRunLens.push(currentStreak);
       currentStreak = 1;
     } else {
       currentStreak++;
@@ -477,6 +588,8 @@ function calculateSimSample(arr: number[], currentMode: GameMode): SimSample {
     }
   }
   runLengths[currentStreak] = (runLengths[currentStreak] || 0) + 1;
+  orderedRunLens.push(currentStreak);
+  const runTrendRho = computeRunOrderSpearmanRho(orderedRunLens, maxStreak);
 
   // Entropy & Chi-Square
   let entropy = 0;
@@ -533,6 +646,8 @@ function calculateSimSample(arr: number[], currentMode: GameMode): SimSample {
     if (i < n - 1) num += d * (arr[i + 1] - mean);
   }
   const lag1Autocorr = den === 0 ? 0 : num / den;
+  const localVar = computeLocalWindowVariance(arr, currentMode);
+  const maxGap = computeMaxReturnGap(arr, currentMode);
 
   return {
     shifts,
@@ -542,6 +657,9 @@ function calculateSimSample(arr: number[], currentMode: GameMode): SimSample {
     lzComplexity,
     lag1Autocorr,
     chiSquareStat,
+    runTrendRho,
+    localVar,
+    maxGap,
     frequencies,
     runLengths,
   };
@@ -626,7 +744,8 @@ function balancePlausibility(chi2P: number, n: number): number {
 export const analyzeData = (
   user: UserStats,
   sims: SimSample[],
-  currentMode: GameMode
+  currentMode: GameMode,
+  keystrokeSamples: KeystrokeSample[] = []
 ): AnalysisResults => {
   const shiftArr = sims.map((s) => s.shifts).sort((a, b) => a - b);
   const streakArr = sims.map((s) => s.maxStreak).sort((a, b) => a - b);
@@ -635,6 +754,32 @@ export const analyzeData = (
   const lzArr = sims.map((s) => s.lzComplexity).sort((a, b) => a - b);
   const autocorrArr = sims.map((s) => s.lag1Autocorr).sort((a, b) => a - b);
   const chi2Arr = sims.map((s) => s.chiSquareStat).sort((a, b) => a - b);
+  const runTrendArr = sims.map((s) => s.runTrendRho).sort((a, b) => a - b);
+  const localVarArr = sims.map((s) => s.localVar).sort((a, b) => a - b);
+  const maxGapArr = sims.map((s) => s.maxGap).sort((a, b) => a - b);
+
+  // Exact two-tailed Monte Carlo p-value for run-length trend over time
+  const absUserRho = Math.abs(user.runLengthTrend.spearmanRho);
+  let extremeTrendCount = 0;
+  for (let i = 0; i < sims.length; i++) {
+    if (Math.abs(sims[i].runTrendRho) >= absUserRho - 1e-12) {
+      extremeTrendCount++;
+    }
+  }
+  const runTrendPValue =
+    user.runSequence.length < 4
+      ? 1
+      : Math.max(1 / sims.length, Math.min(1, extremeTrendCount / sims.length));
+
+  const runTrendDirection: RunLengthTrend['direction'] =
+    runTrendPValue < 0.1
+      ? user.runLengthTrend.spearmanRho > 0
+        ? 'increasing'
+        : 'decreasing'
+      : 'stationary';
+
+  const userLocalVar = computeLocalWindowVariance(user.sequence, currentMode);
+  const userMaxGap = computeMaxReturnGap(user.sequence, currentMode);
 
   const percentiles = {
     shifts: getMidRankPercentile(shiftArr, user.shifts),
@@ -644,6 +789,31 @@ export const analyzeData = (
     lz: getMidRankPercentile(lzArr, user.lzComplexity),
     lag1Autocorr: getMidRankPercentile(autocorrArr, user.lag1Autocorr),
     chiSquare: getMidRankPercentile(chi2Arr, user.chiSquare.stat),
+    runTrend: getMidRankPercentile(runTrendArr, user.runLengthTrend.spearmanRho),
+    localVar: getMidRankPercentile(localVarArr, userLocalVar),
+    maxGap: getMidRankPercentile(maxGapArr, userMaxGap),
+  };
+
+  const extended = computeExtendedStats({
+    sequence: user.sequence,
+    labels: user.labels,
+    mode: currentMode,
+    cumulativeWalk: user.cumulativeWalk,
+    simLocalVars: localVarArr,
+    simMaxGaps: maxGapArr,
+    localVarPercentile: percentiles.localVar,
+    maxGapPercentile: percentiles.maxGap,
+    keystrokeSamples,
+  });
+
+  const enrichedUser: UserStats = {
+    ...user,
+    runLengthTrend: {
+      ...user.runLengthTrend,
+      pValue: runTrendPValue,
+      direction: runTrendDirection,
+    },
+    extended,
   };
 
   // Expected run lengths across simulations
@@ -657,15 +827,40 @@ export const analyzeData = (
     expectedRunLengths[k] = expectedRunLengths[k] / sims.length;
   });
 
-  // 5 Radar Dimensions (0..100)
-  const balanceScore = balancePlausibility(user.chiSquare.pValue, user.length);
-  const independenceScore = Math.round(
-    twoTailedPlausibility(percentiles.shifts) * 0.65 +
-      twoTailedPlausibility(percentiles.lag1Autocorr) * 0.35
+  // 5 Radar Dimensions (0..100) incorporating the extended bias suite
+  const rawBalanceScore = balancePlausibility(user.chiSquare.pValue, user.length);
+  const localBalancePlaus = twoTailedPlausibility(percentiles.localVar);
+  const balanceScore = Math.round(rawBalanceScore * 0.68 + localBalancePlaus * 0.32);
+
+  const mindReaderPenalty =
+    extended.mindReader.pValue < 0.01
+      ? 35
+      : extended.mindReader.pValue < 0.05
+        ? 18
+        : 0;
+  const independenceScore = Math.max(
+    5,
+    Math.round(
+      twoTailedPlausibility(percentiles.shifts) * 0.55 +
+        twoTailedPlausibility(percentiles.lag1Autocorr) * 0.25 +
+        twoTailedPlausibility(percentiles.maxGap) * 0.2 -
+        mindReaderPenalty * 0.5
+    )
   );
-  const streakScore = twoTailedPlausibility(percentiles.streaks);
-  const unpredictabilityScore = twoTailedPlausibility(percentiles.bigramEntropy);
-  const complexityScore = twoTailedPlausibility(percentiles.lz);
+  const streakScore = Math.round(
+    twoTailedPlausibility(percentiles.streaks) * 0.72 +
+      twoTailedPlausibility(percentiles.runTrend) * 0.28
+  );
+  const serialPenalty = extended.serialPattern.pValue < 0.05 ? 16 : 0;
+  const unpredictabilityScore = Math.max(
+    5,
+    Math.round(twoTailedPlausibility(percentiles.bigramEntropy) - mindReaderPenalty * 0.65 - serialPenalty)
+  );
+  const spectralPenalty = extended.spectral.pValue < 0.05 ? 18 : 0;
+  const complexityScore = Math.max(
+    5,
+    Math.round(twoTailedPlausibility(percentiles.lz) - spectralPenalty)
+  );
 
   const radarDimensions: RadarDimension[] = [
     {
@@ -695,11 +890,15 @@ export const analyzeData = (
       label: 'Streaks',
       score: streakScore,
       summary:
-        percentiles.streaks < 12
-          ? 'Avoiding natural streaks'
-          : percentiles.streaks > 93
-            ? 'Unusually long streak'
-            : 'Realistic run lengths',
+        runTrendDirection === 'increasing'
+          ? 'Streaks grew longer over time'
+          : runTrendDirection === 'decreasing'
+            ? 'Streaks shrank over time'
+            : percentiles.streaks < 12
+              ? 'Avoiding natural streaks'
+              : percentiles.streaks > 93
+                ? 'Unusually long streak'
+                : 'Stationary, realistic runs',
     },
     {
       key: 'unpredictability',
@@ -795,6 +994,25 @@ export const analyzeData = (
     });
   }
 
+  // 2b. Run-Length Escalation / Fatigue Drift Over Time
+  if (runTrendDirection === 'increasing') {
+    tells.push({
+      id: 'run-escalation-bias',
+      severity: runTrendPValue < 0.05 ? 'bias' : 'caution',
+      title: 'Escalating Streak Drift (Fatigue / Late Compensation)',
+      metricTag: `ρ = +${enrichedUser.runLengthTrend.spearmanRho.toFixed(2)} · p = ${runTrendPValue.toFixed(3)}`,
+      detail: `Your streaks grew noticeably longer over time (first-half avg ${enrichedUser.runLengthTrend.earlyMean.toFixed(2)} → second-half avg ${enrichedUser.runLengthTrend.lateMean.toFixed(2)}). Humans often start cautiously alternating, then get "stickier" from cognitive fatigue or add longer streaks later to look more random.`,
+    });
+  } else if (runTrendDirection === 'decreasing') {
+    tells.push({
+      id: 'run-decay-bias',
+      severity: runTrendPValue < 0.05 ? 'bias' : 'caution',
+      title: 'Shrinking Streak Drift (Late Over-Correction)',
+      metricTag: `ρ = ${enrichedUser.runLengthTrend.spearmanRho.toFixed(2)} · p = ${runTrendPValue.toFixed(3)}`,
+      detail: `Your streaks grew shorter as the sequence progressed (first-half avg ${enrichedUser.runLengthTrend.earlyMean.toFixed(2)} → second-half avg ${enrichedUser.runLengthTrend.lateMean.toFixed(2)}), suggesting tighter manual alternation near the end.`,
+    });
+  }
+
   // 3. Distribution Balance (Over-balanced vs Skewed)
   if (user.chiSquare.pValue < 0.05) {
     tells.push({
@@ -852,6 +1070,99 @@ export const analyzeData = (
     });
   }
 
+  // 6. Online Mind-Reader Predictability
+  if (extended.mindReader.status === 'predictable') {
+    tells.push({
+      id: 'mind-reader-hit',
+      severity: extended.mindReader.pValue < 0.01 ? 'bias' : 'caution',
+      title: 'Predictable Personal Habits (Mind-Reader Hit)',
+      metricTag: `${(extended.mindReader.accuracy * 100).toFixed(1)}% hit rate vs ${(extended.mindReader.chanceBaseline * 100).toFixed(1)}% chance · p = ${extended.mindReader.pValue.toFixed(3)}`,
+      detail: `Mr. Random's online predictor learned your habits as you went and correctly guessed ${extended.mindReader.correctPredictions} of ${extended.mindReader.totalPredictions} upcoming symbols.`,
+    });
+  }
+
+  // 7. Local Window Over-Balancing (Law of Small Numbers)
+  if (extended.localBalance.status === 'over-balanced') {
+    tells.push({
+      id: 'local-over-balance',
+      severity: 'bias',
+      title: 'Law of Small Numbers (Local Over-Balancing)',
+      metricTag: `Window σ = ${extended.localBalance.observedStd.toFixed(3)} vs ${extended.localBalance.expectedStd.toFixed(3)} · ${percentiles.localVar}th %ile`,
+      detail: `Every sliding ${extended.localBalance.windowSize}-step chunk stayed artificially close to the center. Real randomness frequently produces lopsided short windows.`,
+    });
+  }
+
+  // 8. Forced Coverage / Gap Drought Avoidance
+  if (extended.gapCoverage.status === 'forced-coverage') {
+    tells.push({
+      id: 'forced-coverage',
+      severity: 'bias',
+      title: 'Forced Coverage (Shortened Dry Spells)',
+      metricTag: `Max gap ${extended.gapCoverage.maxGap} vs ${extended.gapCoverage.expectedMaxGap.toFixed(1)} exp · ${percentiles.maxGap}th %ile`,
+      detail: `You didn't let symbols stay absent long enough. People mentally track "overdue" outcomes and force them back in far sooner than chance would.`,
+    });
+  }
+
+  // 9. Dice-Specific Step/Counting & Edge Avoidance
+  if (extended.diceSteps && extended.diceSteps.status !== 'natural') {
+    tells.push({
+      id: 'dice-step-bias',
+      severity: 'bias',
+      title:
+        extended.diceSteps.status === 'counting-bias'
+          ? 'Sequential Counting Bias (±1 Steps)'
+          : 'Adjacent-Number Avoidance',
+      metricTag: `±1 steps: ${(extended.diceSteps.adjacentRate * 100).toFixed(1)}% vs 27.8% · p = ${extended.diceSteps.pValue.toFixed(3)}`,
+      detail:
+        extended.diceSteps.status === 'counting-bias'
+          ? `You slipped into ascending/descending step habits (${extended.diceSteps.countingTriples} counting triples like 2-3-4 or 5-4-3).`
+          : `You actively avoided picking adjacent faces (±1), making artificially wide jumps across the die.`,
+    });
+  }
+
+  if (extended.edgeBias && extended.edgeBias.status === 'edge-avoidance') {
+    tells.push({
+      id: 'edge-avoidance',
+      severity: 'caution',
+      title: 'Endpoint / Edge Avoidance (1 & 6)',
+      metricTag: `Edges: ${(extended.edgeBias.edgeRate * 100).toFixed(1)}% vs 33.3% · p = ${extended.edgeBias.pValue.toFixed(3)}`,
+      detail: `You favored middle numbers (2–5) and under-selected extreme faces (1 and 6), a classic human "center bias."`,
+    });
+  }
+
+  // 10. Hidden Spectral Periodicity
+  if (extended.spectral.status === 'periodic') {
+    tells.push({
+      id: 'spectral-rhythm',
+      severity: 'caution',
+      title: `Hidden Periodic Cadence (~${extended.spectral.peakPeriod.toFixed(1)}-Step Rhythm)`,
+      metricTag: `Peak ${extended.spectral.peakPower.toFixed(1)}× noise · p = ${extended.spectral.pValue.toFixed(3)}`,
+      detail: `Fourier spectral analysis detected a repeating rhythm every ~${extended.spectral.peakPeriod.toFixed(1)} entries above the 95% white-noise ceiling.`,
+    });
+  }
+
+  // 11. End-Game Correction
+  if (extended.endGameBias.status === 'over-correcting') {
+    tells.push({
+      id: 'endgame-correction',
+      severity: 'caution',
+      title: 'End-Game Balance Steering',
+      metricTag: `Pull Z = +${extended.endGameBias.pullZ.toFixed(2)} · p = ${extended.endGameBias.pValue.toFixed(3)}`,
+      detail: `In the final 20% of your sequence, you steered strongly back toward 0 drift—likely trying to "even up" your total before finishing.`,
+    });
+  }
+
+  // 12. Live Keystroke Hesitation
+  if (extended.keystrokeTiming.available && extended.keystrokeTiming.pValue < 0.08 && extended.keystrokeTiming.diffMs > 25) {
+    tells.push({
+      id: 'keystroke-hesitation',
+      severity: 'caution',
+      title: 'Repeat Hesitation (Keystroke Timing)',
+      metricTag: `+${Math.round(extended.keystrokeTiming.diffMs)}ms slower on repeats · p = ${extended.keystrokeTiming.pValue.toFixed(3)}`,
+      detail: `You paused noticeably longer before repeating a symbol (${Math.round(extended.keystrokeTiming.repeatAvgMs)}ms) than before switching (${Math.round(extended.keystrokeTiming.switchAvgMs)}ms).`,
+    });
+  }
+
   // Narrative Verdict from Mr. Random
   let verdict =
     "Impressive sleight of hand—Mr. Random can't reliably separate your sequence from pure mathematical chance. Either you have uncanny chaos intuition, or you flipped a real coin.";
@@ -869,6 +1180,9 @@ export const analyzeData = (
     } else if (percentiles.lz < 10) {
       verdict =
         'Caught! Your sequence is overly compressible—your subconscious kept recycling the same familiar mental motifs.';
+    } else if (runTrendDirection === 'increasing' && runTrendPValue < 0.05) {
+      verdict =
+        'Caught! Your streaks drifted steadily longer over time—a classic human tell caused by cognitive fatigue or late-stage streak compensation after starting out too cautious.';
     } else if (percentiles.shifts < 10) {
       verdict =
         'Caught! Too few transitions—you clustered outcomes into deliberate blocks rather than letting independent chance wander.';
@@ -886,6 +1200,7 @@ export const analyzeData = (
     }
   }
 
+  const simMeanLocalVar = localVarArr.reduce((a, b) => a + b, 0) / sims.length;
   const simAverages = {
     shifts: (shiftArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(1),
     maxStreak: (streakArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(1),
@@ -894,6 +1209,9 @@ export const analyzeData = (
     lzComplexity: (lzArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(1),
     lag1Autocorr: (autocorrArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(3),
     chiSquareStat: (chi2Arr.reduce((a, b) => a + b, 0) / sims.length).toFixed(2),
+    runTrendRho: (runTrendArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(3),
+    localStd: Math.sqrt(Math.max(0, simMeanLocalVar)).toFixed(3),
+    maxGap: (maxGapArr.reduce((a, b) => a + b, 0) / sims.length).toFixed(1),
     frequencies: (currentMode === 'dice'
       ? { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 }
       : { 0: 0, 1: 0 }) as Record<string, number | string>,
@@ -915,12 +1233,14 @@ export const analyzeData = (
   return {
     mode: currentMode,
     simRuns: sims.length,
-    user,
+    user: enrichedUser,
+    extended,
     simulations: {
       shiftData: shiftArr,
       streakData: streakArr,
       lzData: lzArr,
       autocorrData: autocorrArr,
+      runTrendData: runTrendArr,
       averages: simAverages,
     },
     percentiles,

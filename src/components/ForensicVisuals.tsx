@@ -1,5 +1,11 @@
 import React, { useState, useMemo } from 'react';
-import { GameMode, RadarDimension, PatternMotif } from '../types';
+import {
+  GameMode,
+  RadarDimension,
+  PatternMotif,
+  RunSegment,
+  RunLengthTrend,
+} from '../types';
 
 /* ============================================================================
  * 1. Five-Axis Randomness Profile Radar Chart
@@ -731,6 +737,285 @@ export const AutocorrelationChart: React.FC<AutocorrelationChartProps> = ({
         ) : (
           <span>
             Bars escaping the purple 95% band reveal alternation habits (negative) or rhythmic mental loops (positive).
+          </span>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+ * 5. Chronological Streak Evolution Chart (Run-Length Drift / Stationarity)
+ * ==========================================================================*/
+
+interface RunLengthTrendChartProps {
+  runs: RunSegment[];
+  trend: RunLengthTrend;
+  labels: string[];
+  mode: GameMode;
+}
+
+export const RunLengthTrendChart: React.FC<RunLengthTrendChartProps> = ({
+  runs,
+  trend,
+  labels,
+  mode,
+}) => {
+  const [hoveredRun, setHoveredRun] = useState<RunSegment | null>(null);
+
+  const width = 680;
+  const height = 240;
+  const padding = { top: 34, right: 24, bottom: 38, left: 42 };
+  const innerWidth = width - padding.left - padding.right;
+  const innerHeight = height - padding.top - padding.bottom;
+
+  const isDice = mode === 'dice';
+  const offset = isDice ? 1 : 0;
+  const m = runs.length;
+
+  const maxY = Math.max(
+    3,
+    Math.ceil(trend.expectedMeanRun + 1),
+    ...runs.map((r) => r.length)
+  );
+
+  const xScale = (idx: number) =>
+    m <= 1 ? padding.left + innerWidth / 2 : padding.left + (idx / (m - 1)) * innerWidth;
+  const yScale = (val: number) =>
+    padding.top + innerHeight - (Math.max(0, Math.min(maxY, val)) / maxY) * innerHeight;
+
+  const slotWidth = innerWidth / Math.max(1, m);
+  const barWidth = Math.max(3, Math.min(20, slotWidth * 0.65));
+
+  // Trend line endpoints (clamped into plot box)
+  const yStartRaw = trend.intercept;
+  const yEndRaw = trend.intercept + trend.slope * Math.max(0, m - 1);
+  const trendStroke =
+    trend.direction === 'increasing'
+      ? 'stroke-amber-400'
+      : trend.direction === 'decreasing'
+        ? 'stroke-rose-400'
+        : 'stroke-teal-300';
+
+  const midX = padding.left + innerWidth / 2;
+
+  const getBarFill = (val: number) => {
+    if (!isDice) {
+      return val === 0 ? 'fill-indigo-400/75' : 'fill-teal-400/75';
+    }
+    const palette: Record<number, string> = {
+      1: 'fill-sky-400/75',
+      2: 'fill-teal-400/75',
+      3: 'fill-indigo-400/75',
+      4: 'fill-violet-400/75',
+      5: 'fill-purple-400/75',
+      6: 'fill-rose-400/75',
+    };
+    return palette[val] || 'fill-purple-400/75';
+  };
+
+  const yTicks = maxY <= 6 ? Array.from({ length: maxY }, (_, i) => i + 1) : [1, Math.round(maxY / 2), maxY];
+
+  return (
+    <div className="space-y-3">
+      {/* Early vs Late Half Quick Comparison */}
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-400">
+          <span>
+            Early half avg:{' '}
+            <strong className="text-slate-100">{trend.earlyMean.toFixed(2)}</strong>
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            →
+          </span>
+          <span>
+            Late half avg:{' '}
+            <strong
+              className={
+                trend.direction === 'increasing'
+                  ? 'text-amber-300'
+                  : trend.direction === 'decreasing'
+                    ? 'text-rose-300'
+                    : 'text-teal-300'
+              }
+            >
+              {trend.lateMean.toFixed(2)}
+            </strong>
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            Stationary ideal: <strong className="text-slate-300">{trend.expectedMeanRun.toFixed(2)}</strong>
+          </span>
+        </div>
+
+        <span className="text-slate-400">
+          {m} total runs
+        </span>
+      </div>
+
+      <div className="w-full overflow-x-auto">
+        <svg
+          viewBox={`0 0 ${width} ${height}`}
+          className="w-full min-w-[480px] h-auto overflow-visible"
+          role="img"
+          aria-label="Chronological run length evolution chart"
+        >
+          {/* Legend */}
+          <g transform={`translate(${width - 255}, 10)`}>
+            <line x1="0" y1="5" x2="16" y2="5" className={`${trendStroke} stroke-[2.5px]`} />
+            <text x="22" y="9" className="text-[11px] fill-slate-300">
+              Trend Line
+            </text>
+            <line
+              x1="100"
+              y1="5"
+              x2="116"
+              y2="5"
+              className="stroke-white/30 stroke-1"
+              strokeDasharray="4 4"
+            />
+            <text x="122" y="9" className="text-[11px] fill-slate-400">
+              Expected Avg ({trend.expectedMeanRun.toFixed(1)})
+            </text>
+          </g>
+
+          {/* Midpoint Divider (Early vs Late Half) */}
+          <line
+            x1={midX}
+            y1={padding.top}
+            x2={midX}
+            y2={padding.top + innerHeight}
+            className="stroke-white/10"
+            strokeDasharray="3 3"
+          />
+
+          {/* Horizontal Gridlines & Y Ticks */}
+          {yTicks.map((tick) => {
+            const y = yScale(tick);
+            return (
+              <g key={tick}>
+                <line
+                  x1={padding.left}
+                  y1={y}
+                  x2={width - padding.right}
+                  y2={y}
+                  className="stroke-white/8"
+                  strokeWidth={1}
+                />
+                <text
+                  x={padding.left - 8}
+                  y={y + 3}
+                  textAnchor="end"
+                  className="text-[10px] font-mono fill-slate-500 tabular-nums"
+                >
+                  {tick}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Baseline */}
+          <line
+            x1={padding.left}
+            y1={padding.top + innerHeight}
+            x2={width - padding.right}
+            y2={padding.top + innerHeight}
+            className="stroke-white/20"
+            strokeWidth={1}
+          />
+
+          {/* Expected Stationary Mean Run Length Line */}
+          <line
+            x1={padding.left}
+            y1={yScale(trend.expectedMeanRun)}
+            x2={width - padding.right}
+            y2={yScale(trend.expectedMeanRun)}
+            className="stroke-white/30"
+            strokeDasharray="4 4"
+            strokeWidth={1.2}
+          />
+
+          {/* Chronological Run Bars */}
+          {runs.map((run) => {
+            const cx = xScale(run.runIndex);
+            const yTop = yScale(run.length);
+            const barH = Math.max(2, padding.top + innerHeight - yTop);
+            const isHovered = hoveredRun?.runIndex === run.runIndex;
+
+            return (
+              <rect
+                key={run.runIndex}
+                x={cx - barWidth / 2}
+                y={yTop}
+                width={barWidth}
+                height={barH}
+                rx={2.5}
+                className={`${getBarFill(run.value)} cursor-pointer transition-opacity duration-150 ${
+                  hoveredRun && !isHovered ? 'opacity-40' : 'opacity-100'
+                }`}
+                onMouseEnter={() => setHoveredRun(run)}
+                onMouseLeave={() => setHoveredRun(null)}
+              />
+            );
+          })}
+
+          {/* OLS Trend Line Overlay */}
+          {m >= 2 && (
+            <line
+              x1={xScale(0)}
+              y1={yScale(yStartRaw)}
+              x2={xScale(m - 1)}
+              y2={yScale(yEndRaw)}
+              className={`${trendStroke} stroke-[2.5px]`}
+              strokeLinecap="round"
+              pointerEvents="none"
+            />
+          )}
+
+          {/* X Axis Labels */}
+          <text
+            x={padding.left}
+            y={height - 10}
+            textAnchor="start"
+            className="text-[11px] font-mono fill-slate-500"
+          >
+            Run 1 (Start)
+          </text>
+          <text
+            x={midX}
+            y={height - 10}
+            textAnchor="middle"
+            className="text-[11px] font-mono fill-slate-500"
+          >
+            Midpoint
+          </text>
+          <text
+            x={width - padding.right}
+            y={height - 10}
+            textAnchor="end"
+            className="text-[11px] font-mono fill-slate-500"
+          >
+            Run {m} (End)
+          </text>
+        </svg>
+      </div>
+
+      {/* Hover Readout */}
+      <div className="min-h-[18px] text-[11px] font-mono text-slate-400 tabular-nums">
+        {hoveredRun ? (
+          <span>
+            Run <strong className="text-white">#{hoveredRun.runIndex + 1}</strong> · Symbol{' '}
+            <strong className="text-teal-300">
+              {labels[hoveredRun.value - offset] ?? hoveredRun.value}
+            </strong>{' '}
+            · Length <strong className="text-white">{hoveredRun.length}</strong> (entries #
+            {hoveredRun.startIdx + 1}–#{hoveredRun.endIdx + 1})
+          </span>
+        ) : (
+          <span className="text-slate-500">
+            In true randomness the trend line stays flat. A rising slope exposes cognitive fatigue or late-stage streak compensation.
           </span>
         )}
       </div>

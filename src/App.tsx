@@ -7,7 +7,12 @@ import {
   Trophy,
   RotateCcw,
 } from 'lucide-react';
-import { GameMode, AnalysisResults, RoundHistoryEntry } from './types';
+import {
+  GameMode,
+  AnalysisResults,
+  RoundHistoryEntry,
+  KeystrokeSample,
+} from './types';
 import {
   parseInput,
   calculateStats,
@@ -18,6 +23,7 @@ import {
 import { MrRandomLogo } from './components/MrRandomLogo';
 import { SequenceInputStudio } from './components/SequenceInputStudio';
 import { StatCard } from './components/StatCard';
+import { TestInfoPopover } from './components/TestInfoPopover';
 import {
   HistogramChart,
   OutcomeDistributionChart,
@@ -29,7 +35,19 @@ import {
   SequenceRibbon,
   TransitionMatrixChart,
   AutocorrelationChart,
+  RunLengthTrendChart,
 } from './components/ForensicVisuals';
+import {
+  MindReaderChart,
+  LocalBalanceChart,
+  GapCoverageChart,
+  SerialPatternChart,
+  SpectralChart,
+  DiceStepAndEdgeChart,
+  KeystrokeTimingChart,
+} from './components/ExtendedVisuals';
+
+type ForensicTab = 'all' | 'predictability' | 'local' | 'patterns' | 'core';
 
 export default function App() {
   const [mode, setMode] = useState<GameMode>('coin');
@@ -40,8 +58,16 @@ export default function App() {
   const [wasTrueRng, setWasTrueRng] = useState(false);
   const [error, setError] = useState('');
   const [history, setHistory] = useState<RoundHistoryEntry[]>([]);
+  const [activeTab, setActiveTab] = useState<ForensicTab>('all');
+  const [liveTimingCount, setLiveTimingCount] = useState(0);
 
   const resultsRef = useRef<HTMLDivElement | null>(null);
+  const keystrokeLogRef = useRef<{ time: number; char: string }[]>([]);
+
+  const resetTiming = () => {
+    keystrokeLogRef.current = [];
+    setLiveTimingCount(0);
+  };
 
   const handleModeChange = (nextMode: GameMode) => {
     if (nextMode === mode) return;
@@ -50,15 +76,63 @@ export default function App() {
     setResults(null);
     setWasTrueRng(false);
     setError('');
+    resetTiming();
   };
 
   const handleInputChange = (val: string, fromRng = false) => {
+    const prev = inputString;
+    if (fromRng || val === '') {
+      resetTiming();
+    } else if (val.length === prev.length + 1 && val.startsWith(prev)) {
+      const added = val[val.length - 1];
+      if (!/\s/.test(added)) {
+        keystrokeLogRef.current.push({ time: performance.now(), char: added.toUpperCase() });
+        setLiveTimingCount(keystrokeLogRef.current.length);
+      }
+    } else if (val.length === prev.length - 1 && prev.startsWith(val)) {
+      const removed = prev[prev.length - 1];
+      if (!/\s/.test(removed) && keystrokeLogRef.current.length > 0) {
+        keystrokeLogRef.current.pop();
+        setLiveTimingCount(keystrokeLogRef.current.length);
+      }
+    } else {
+      // Pasted block or mid-string edit: discard timing so behavioral data stays authentic
+      resetTiming();
+    }
+
     setInputString(val);
     setWasTrueRng(fromRng);
     if (error) setError('');
   };
 
-  const runAnalysisForInput = (rawInput: string, activeMode: GameMode, isRngSample: boolean) => {
+  const buildKeystrokeSamples = (activeMode: GameMode, labels: string[]): KeystrokeSample[] => {
+    const raw = keystrokeLogRef.current.filter((entry) =>
+      activeMode === 'dice'
+        ? entry.char >= '1' && entry.char <= '6'
+        : labels.includes(entry.char)
+    );
+    const samples: KeystrokeSample[] = [];
+    let streak = 1;
+    for (let i = 1; i < raw.length; i++) {
+      const isRepeat = raw[i].char === raw[i - 1].char;
+      samples.push({
+        step: i + 1,
+        ms: raw[i].time - raw[i - 1].time,
+        isRepeat,
+        streakBefore: streak,
+        symbol: raw[i].char,
+      });
+      streak = isRepeat ? streak + 1 : 1;
+    }
+    return samples;
+  };
+
+  const runAnalysisForInput = (
+    rawInput: string,
+    activeMode: GameMode,
+    isRngSample: boolean,
+    useLiveTiming: boolean
+  ) => {
     setError('');
     setResults(null);
     setIsAnalyzing(true);
@@ -75,9 +149,12 @@ export default function App() {
           throw new Error('Coin mode needs at least two different characters (such as H and T).');
         }
 
+        const keystrokeSamples = useLiveTiming
+          ? buildKeystrokeSamples(activeMode, parsed.labels)
+          : [];
         const userStats = calculateStats(parsed.sequence, activeMode, parsed.labels);
         const simSamples = runSimulations(parsed.sequence.length, simRuns, activeMode);
-        const analysis = analyzeData(userStats, simSamples, activeMode);
+        const analysis = analyzeData(userStats, simSamples, activeMode, keystrokeSamples);
 
         setResults(analysis);
 
@@ -106,14 +183,15 @@ export default function App() {
   };
 
   const handleAnalyze = () => {
-    runAnalysisForInput(inputString, mode, wasTrueRng);
+    runAnalysisForInput(inputString, mode, wasTrueRng, !wasTrueRng);
   };
 
   const handleGenerateTrueRng = () => {
     const generated = generateTrueRandomSequence(mode, 60);
+    resetTiming();
     setInputString(generated);
     setWasTrueRng(true);
-    runAnalysisForInput(generated, mode, true);
+    runAnalysisForInput(generated, mode, true, false);
   };
 
   const bestHumanScore = history
@@ -228,6 +306,7 @@ export default function App() {
           onAnalyze={handleAnalyze}
           onGenerateTrueRng={handleGenerateTrueRng}
           wasTrueRng={wasTrueRng}
+          liveTimingCount={liveTimingCount}
           error={error}
         />
 
@@ -399,8 +478,9 @@ export default function App() {
                       {/* 5-Axis Radar Profile */}
                       <div className="lg:col-span-5 bg-slate-900/45 backdrop-blur-md p-7 rounded-3xl border border-white/10 flex flex-col justify-between">
                         <div>
-                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1">
-                            Randomness Fingerprint
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1 flex items-center gap-2 flex-wrap">
+                            <span>Randomness Fingerprint</span>
+                            <TestInfoPopover testKey="radarFingerprint" />
                           </h3>
                           <p className="text-xs text-slate-400 leading-relaxed">
                             Five independent plausibility axes calibrated against your{' '}
@@ -415,14 +495,53 @@ export default function App() {
                   );
                 })()}
 
+                {/* Forensic Suite Category Filter Tabs */}
+                <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+                  <div
+                    className="inline-flex flex-wrap items-center gap-1 p-1 bg-slate-900/70 rounded-2xl border border-white/10"
+                    role="tablist"
+                    aria-label="Forensic test categories"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All Forensics' },
+                        { id: 'predictability', label: 'Predictability & Timing' },
+                        { id: 'local', label: 'Local & Gaps' },
+                        { id: 'patterns', label: 'Patterns & Spectrum' },
+                        { id: 'core', label: 'Core & Distributions' },
+                      ] as { id: ForensicTab; label: string }[]
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === tab.id}
+                        onClick={() => setActiveTab(tab.id)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                          activeTab === tab.id
+                            ? 'bg-purple-600/35 text-purple-100 border border-purple-400/35 shadow-sm'
+                            : 'text-slate-400 hover:text-slate-200 border border-transparent'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  <p className="text-xs text-slate-500">
+                    Hover or click any (i) icon to explore each test, its human bias, and its impact on decision making.
+                  </p>
+                </div>
+
                 {/* 6 Core Statistical Metric Cards */}
+                {(activeTab === 'all' || activeTab === 'core') && (
                 <section className="space-y-4">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <h2 className="text-xl font-display font-medium text-slate-100">
                       Core Statistical Metrics
                     </h2>
                     <p className="text-xs text-slate-400">
-                      Click the info button on any card for mathematical context and bias intuition.
+                      Primary independence, fairness, and compressibility indicators.
                     </p>
                   </div>
 
@@ -431,7 +550,7 @@ export default function App() {
                     <StatCard
                       title="Lag-1 Autocorrelation"
                       description="Detects Gambler's Fallacy and repeat avoidance."
-                      detailedExplanation="Measures whether your next choice depends on the one you just made. True randomness centers near 0. Negative values expose alternation bias (switching too often after a symbol because repeats don't feel random). Positive values indicate sticky clustering."
+                      testKey="lag1Autocorr"
                       formulaHint={`Repeat rate: ${(results.user.repeatRate * 100).toFixed(1)}% vs ${(results.user.expectedRepeatRate * 100).toFixed(1)}% expected`}
                       value={`${results.user.lag1Autocorr >= 0 ? '+' : ''}${results.user.lag1Autocorr.toFixed(3)}`}
                       expected={results.simulations.averages.lag1Autocorr}
@@ -445,7 +564,7 @@ export default function App() {
                     <StatCard
                       title="Wald-Wolfowitz Runs Z"
                       description="Tests sequential independence of streaks."
-                      detailedExplanation="Compares your total number of unbroken runs against the exact mathematical distribution for an independent sequence. Large positive Z means you broke up streaks too early (hyper-alternation); large negative Z means you forced long artificial blocks."
+                      testKey="runsZ"
                       formulaHint={`Runs: ${results.user.runsTest.runs} vs ${results.user.runsTest.expectedRuns.toFixed(1)} expected (p = ${results.user.runsTest.pValue.toFixed(3)})`}
                       value={`${results.user.runsTest.zScore >= 0 ? '+' : ''}${results.user.runsTest.zScore.toFixed(2)}`}
                       expected="0.00"
@@ -469,7 +588,7 @@ export default function App() {
                     <StatCard
                       title="Chi-Square Goodness of Fit"
                       description="Flags skewed favorites or uncanny over-balancing."
-                      detailedExplanation="Evaluates how far your outcome counts drift from uniform expectation. A very low p-value (< 0.05) reveals favorite-outcome bias. Conversely, an eerily high p-value (> 0.94) often reveals human 'mental accounting'—trying too hard to keep totals equal."
+                      testKey="chiSquare"
                       formulaHint={`df = ${results.user.chiSquare.df} · p-value = ${results.user.chiSquare.pValue.toFixed(3)}`}
                       value={results.user.chiSquare.stat.toFixed(2)}
                       expected={results.simulations.averages.chiSquareStat}
@@ -495,7 +614,7 @@ export default function App() {
                     <StatCard
                       title="Shannon Entropy"
                       description="Information density across symbol proportions."
-                      detailedExplanation="Quantifies overall symbol unpredictability in bits. Because true random samples naturally drift slightly off-center, their entropy usually lands just below the theoretical ceiling. Humans who over-balance counts often hit suspiciously perfect entropy."
+                      testKey="shannonEntropy"
                       formulaHint={`Theoretical max: ${results.user.maxTheoreticalEntropy.toFixed(3)} bits`}
                       value={results.user.entropy.toFixed(3)}
                       expected={results.simulations.averages.entropy}
@@ -515,7 +634,7 @@ export default function App() {
                     <StatCard
                       title="Bigram Entropy"
                       description="Measures unpredictability of consecutive pairs."
-                      detailedExplanation="Evaluates how evenly all consecutive pairs (like HH, HT, TH, TT) appear. Even when your single-symbol ratio looks fair, avoiding repeats or favoring certain transitions collapses bigram entropy below true random expectations."
+                      testKey="bigramEntropy"
                       formulaHint={`Theoretical max: ${results.user.maxTheoreticalBigramEntropy.toFixed(3)} bits`}
                       value={results.user.bigramEntropy.toFixed(3)}
                       expected={results.simulations.averages.bigramEntropy}
@@ -529,7 +648,7 @@ export default function App() {
                     <StatCard
                       title="Lempel-Ziv Complexity"
                       description="Unique non-repeating mental sub-patterns."
-                      detailedExplanation="Counts how many novel, never-before-seen subsequence phrases emerge as the sequence unfolds. Real chance constantly invents messy new combinations; under pressure, human working memory recycles the same short blocks, lowering LZ complexity."
+                      testKey="lzComplexity"
                       formulaHint="Based on LZ76 dictionary parsing (higher = less compressible)"
                       value={results.user.lzComplexity}
                       expected={results.simulations.averages.lzComplexity}
@@ -540,12 +659,15 @@ export default function App() {
                     />
                   </div>
                 </section>
+                )}
 
                 {/* Forensic Sequence Tape Spotlight */}
+                {(activeTab === 'all' || activeTab === 'core') && (
                 <section className="bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
                   <div className="mb-5">
-                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
-                      Sequence Forensic Tape
+                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                      <span>Sequence Forensic Tape</span>
+                      <TestInfoPopover testKey="sequenceTape" />
                     </h3>
                     <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
                       Inspect your exact input stream with automated spotlights on your longest identical streak, rapid alternation chains, and most recycled mental motifs.
@@ -560,47 +682,566 @@ export default function App() {
                     topMotifs={results.user.topMotifs}
                   />
                 </section>
+                )}
 
-                {/* Markov Transitions & Multi-Lag Autocorrelation */}
-                <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
-                    <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Markov Transition Matrix
-                      </h3>
-                      <p className="text-sm text-slate-400 leading-relaxed">
-                        Shows what you chose immediately after each symbol. Notice the dashed diagonal—humans consistently under-populate repeat cells.
+                {/* ============================================================
+                 * PREDICTABILITY, DRIFT & LIVE TIMING SUITE
+                 * ==========================================================*/}
+                {(activeTab === 'all' || activeTab === 'predictability') && (
+                  <div className="space-y-6">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 pt-2">
+                      <h2 className="text-xl font-display font-medium text-slate-100">
+                        Predictability, Fatigue &amp; Behavioral Timing
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Can Mr. Random learn your habits, spot late steering, or hear hesitation?
                       </p>
                     </div>
-                    <TransitionMatrixChart
-                      counts={results.user.transitionCounts}
-                      probs={results.user.transitionProbs}
-                      labels={results.user.labels}
-                      mode={results.mode}
-                    />
-                  </div>
 
-                  <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
-                    <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Multi-Lag Autocorrelation
-                      </h3>
-                      <p className="text-sm text-slate-400 leading-relaxed">
-                        Checks whether entries correlate with symbols 1 to 6 steps earlier. Catches both immediate switch habits (Lag 1) and rhythmic loops (Lag 3–5).
+                    {/* 1. Online Mind-Reader Predictor */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title="Online Mind-Reader Hit Rate"
+                          description="Adaptive predictor guessing your next choice from prior habits."
+                          testKey="mindReader"
+                          formulaHint={`Correct: ${results.extended.mindReader.correctPredictions}/${results.extended.mindReader.totalPredictions} · Z = ${results.extended.mindReader.zScore >= 0 ? '+' : ''}${results.extended.mindReader.zScore.toFixed(2)} · p = ${results.extended.mindReader.pValue.toFixed(3)}`}
+                          value={`${(results.extended.mindReader.accuracy * 100).toFixed(1)}%`}
+                          expected={`${(results.extended.mindReader.chanceBaseline * 100).toFixed(1)}%`}
+                          statusLabel={
+                            results.extended.mindReader.status === 'predictable'
+                              ? `Predictable habits · p = ${results.extended.mindReader.pValue.toFixed(3)}`
+                              : `Unpredictable · p = ${results.extended.mindReader.pValue.toFixed(3)}`
+                          }
+                          statusTone={
+                            results.extended.mindReader.pValue < 0.01
+                              ? 'bias'
+                              : results.extended.mindReader.pValue < 0.05
+                                ? 'caution'
+                                : 'normal'
+                          }
+                          valueColor={
+                            results.extended.mindReader.status === 'predictable'
+                              ? 'text-rose-300'
+                              : 'text-teal-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Shannon&apos;s Mind-Reader Learning Curve</span>
+                            <TestInfoPopover
+                              testKey="mindReader"
+                              titleOverride="Shannon's Mind-Reader Learning Curve"
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Tracks Mr. Random&apos;s cumulative guess accuracy as it adapts to your personal reflexes. Staying inside the purple 95% envelope means you resisted prediction.
+                          </p>
+                        </div>
+                        <MindReaderChart stats={results.extended.mindReader} />
+                      </div>
+                    </section>
+
+                    {/* 2. Streak Evolution Over Time (Stationarity / Fatigue) */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title="Streak Drift Over Time (ρ)"
+                          description="Tests if runs lengthen as you progress (fatigue & late compensation)."
+                          testKey="streakDrift"
+                          formulaHint={`Early half avg ${results.user.runLengthTrend.earlyMean.toFixed(2)} → Late half avg ${results.user.runLengthTrend.lateMean.toFixed(2)} · p = ${results.user.runLengthTrend.pValue.toFixed(3)}`}
+                          value={`${results.user.runLengthTrend.spearmanRho >= 0 ? '+' : ''}${results.user.runLengthTrend.spearmanRho.toFixed(3)}`}
+                          expected={results.simulations.averages.runTrendRho}
+                          statusLabel={
+                            results.user.runLengthTrend.direction === 'increasing'
+                              ? `Streaks lengthening · p = ${results.user.runLengthTrend.pValue.toFixed(3)}`
+                              : results.user.runLengthTrend.direction === 'decreasing'
+                                ? `Streaks shrinking · p = ${results.user.runLengthTrend.pValue.toFixed(3)}`
+                                : `Stationary · p = ${results.user.runLengthTrend.pValue.toFixed(3)}`
+                          }
+                          statusTone={
+                            results.user.runLengthTrend.pValue < 0.05
+                              ? 'bias'
+                              : results.user.runLengthTrend.pValue < 0.1
+                                ? 'caution'
+                                : 'normal'
+                          }
+                          valueColor={
+                            results.user.runLengthTrend.direction === 'increasing'
+                              ? 'text-amber-300'
+                              : results.user.runLengthTrend.direction === 'decreasing'
+                                ? 'text-rose-300'
+                                : 'text-teal-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Streak Evolution Over Time (Stationarity Test)</span>
+                            <TestInfoPopover
+                              testKey="streakDrift"
+                              titleOverride="Streak Evolution Over Time"
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Plots every consecutive run from start to finish. Because genuine chance has no fatigue or hindsight, streak lengths stay statistically flat across the sequence.
+                          </p>
+                        </div>
+                        <RunLengthTrendChart
+                          runs={results.user.runSequence}
+                          trend={results.user.runLengthTrend}
+                          labels={results.user.labels}
+                          mode={results.mode}
+                        />
+                      </div>
+                    </section>
+
+                    {/* 3. End-Game Steering & Live Keystroke Hesitation */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col gap-6">
+                        <StatCard
+                          title="End-Game Balance Steering"
+                          description="Checks if your final 20% pulled drift back toward an even split."
+                          testKey="endGameSteering"
+                          formulaHint={`Walk at 80%: ${results.extended.endGameBias.driftAtCut >= 0 ? '+' : ''}${results.extended.endGameBias.driftAtCut.toFixed(2)} → End: ${results.extended.endGameBias.driftAtEnd >= 0 ? '+' : ''}${results.extended.endGameBias.driftAtEnd.toFixed(2)}`}
+                          value={`${results.extended.endGameBias.pullZ >= 0 ? '+' : ''}${results.extended.endGameBias.pullZ.toFixed(2)}`}
+                          expected="0.00"
+                          statusLabel={
+                            results.extended.endGameBias.status === 'over-correcting'
+                              ? `Closing pull detected · p = ${results.extended.endGameBias.pValue.toFixed(3)}`
+                              : `Natural finish · p = ${results.extended.endGameBias.pValue.toFixed(2)}`
+                          }
+                          statusTone={
+                            results.extended.endGameBias.status === 'over-correcting'
+                              ? 'caution'
+                              : 'normal'
+                          }
+                          valueColor={
+                            results.extended.endGameBias.status === 'over-correcting'
+                              ? 'text-amber-300'
+                              : 'text-indigo-300'
+                          }
+                        />
+
+                        <StatCard
+                          title="Keystroke Repeat Hesitation"
+                          description="Live timing gap before typing a repeat vs. switching."
+                          testKey="keystrokeHesitation"
+                          formulaHint={
+                            results.extended.keystrokeTiming.available
+                              ? `Repeat ${Math.round(results.extended.keystrokeTiming.repeatAvgMs)}ms vs Switch ${Math.round(results.extended.keystrokeTiming.switchAvgMs)}ms · p = ${results.extended.keystrokeTiming.pValue.toFixed(3)}`
+                              : 'Type or tap live in the input studio to measure hesitation'
+                          }
+                          value={
+                            results.extended.keystrokeTiming.available
+                              ? `${results.extended.keystrokeTiming.diffMs >= 0 ? '+' : ''}${Math.round(results.extended.keystrokeTiming.diffMs)}ms`
+                              : '—'
+                          }
+                          expected={results.extended.keystrokeTiming.available ? '0ms' : undefined}
+                          statusLabel={
+                            !results.extended.keystrokeTiming.available
+                              ? 'Requires live typing/tapping'
+                              : results.extended.keystrokeTiming.pValue < 0.08 &&
+                                  results.extended.keystrokeTiming.diffMs > 25
+                                ? `Slower on repeats · p = ${results.extended.keystrokeTiming.pValue.toFixed(3)}`
+                                : `Steady cadence · ${results.extended.keystrokeTiming.sampleCount} intervals`
+                          }
+                          statusTone={
+                            results.extended.keystrokeTiming.available &&
+                            results.extended.keystrokeTiming.pValue < 0.08 &&
+                            results.extended.keystrokeTiming.diffMs > 25
+                              ? 'caution'
+                              : 'normal'
+                          }
+                          valueColor="text-purple-300"
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Keystroke Hesitation Cadence</span>
+                            <TestInfoPopover
+                              testKey="keystrokeHesitation"
+                              titleOverride="Keystroke Hesitation Cadence"
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Compares millisecond inter-keystroke intervals before consecutive repeats (amber) versus switches (indigo) during live input.
+                          </p>
+                        </div>
+                        <KeystrokeTimingChart stats={results.extended.keystrokeTiming} />
+                      </div>
+                    </section>
+                  </div>
+                )}
+
+                {/* ============================================================
+                 * LOCAL REPRESENTATIVENESS & FORCED COVERAGE (GAPS) SUITE
+                 * ==========================================================*/}
+                {(activeTab === 'all' || activeTab === 'local') && (
+                  <div className="space-y-6">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 pt-2">
+                      <h2 className="text-xl font-display font-medium text-slate-100">
+                        Local Balance &amp; Dry-Spell Coverage
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Exposing the Law of Small Numbers and mental &ldquo;overdue symbol&rdquo; tracking.
                       </p>
                     </div>
-                    <AutocorrelationChart
-                      autocorrelations={results.user.autocorrelations}
-                      sequenceLength={results.user.length}
-                    />
+
+                    {/* 1. Local Window Balance */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title="Local Window Spread (σ)"
+                          description={`Volatility across sliding ${results.extended.localBalance.windowSize}-step windows.`}
+                          testKey="localWindowSpread"
+                          formulaHint={`Variance ratio: ${results.extended.localBalance.varianceRatio.toFixed(2)}× simulated · ${results.percentiles.localVar}th %ile`}
+                          value={results.extended.localBalance.observedStd.toFixed(3)}
+                          expected={results.simulations.averages.localStd}
+                          statusLabel={
+                            results.extended.localBalance.status === 'over-balanced'
+                              ? `Locally over-balanced · ${results.percentiles.localVar}th %ile`
+                              : results.extended.localBalance.status === 'volatile'
+                                ? `Unusually volatile · ${results.percentiles.localVar}th %ile`
+                                : `Natural local swing · ${results.percentiles.localVar}th %ile`
+                          }
+                          statusTone={
+                            results.extended.localBalance.status === 'over-balanced'
+                              ? 'bias'
+                              : results.extended.localBalance.status === 'volatile'
+                                ? 'caution'
+                                : 'normal'
+                          }
+                          valueColor={
+                            results.extended.localBalance.status === 'over-balanced'
+                              ? 'text-amber-300'
+                              : 'text-indigo-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Sliding-Window Local Representativeness</span>
+                            <TestInfoPopover
+                              testKey="localWindowSpread"
+                              titleOverride="Sliding-Window Local Representativeness"
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Plots the moving average of every consecutive {results.extended.localBalance.windowSize}-entry window. True randomness swings comfortably across the shaded ±1σ and 95% bands instead of hugging the center line.
+                          </p>
+                        </div>
+                        <LocalBalanceChart
+                          stats={results.extended.localBalance}
+                          mode={results.mode}
+                        />
+                      </div>
+                    </section>
+
+                    {/* 2. Forced Coverage / Gap & Coupon Collector */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title="Longest Return Gap"
+                          description="Tests for forced coverage and artificially shortened droughts."
+                          testKey="returnGapCoverage"
+                          formulaHint={`Mean gap ${results.extended.gapCoverage.meanGap.toFixed(2)} (exp ${results.extended.gapCoverage.expectedMeanGap.toFixed(1)}) · Gap σ = ${results.extended.gapCoverage.gapStd.toFixed(2)}`}
+                          value={results.extended.gapCoverage.maxGap}
+                          expected={results.simulations.averages.maxGap}
+                          statusLabel={
+                            results.extended.gapCoverage.status === 'forced-coverage'
+                              ? `Forced coverage · ${results.percentiles.maxGap}th %ile`
+                              : results.extended.gapCoverage.status === 'long-drought'
+                                ? `Extreme drought · ${results.percentiles.maxGap}th %ile`
+                                : `Natural gaps · ${results.percentiles.maxGap}th %ile`
+                          }
+                          statusTone={
+                            results.extended.gapCoverage.status === 'forced-coverage'
+                              ? 'bias'
+                              : results.extended.gapCoverage.status === 'long-drought'
+                                ? 'caution'
+                                : 'normal'
+                          }
+                          valueColor={
+                            results.extended.gapCoverage.status === 'forced-coverage'
+                              ? 'text-amber-300'
+                              : 'text-teal-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Return-Gap &amp; Coupon-Collector Coverage</span>
+                            <TestInfoPopover
+                              testKey="returnGapCoverage"
+                              titleOverride="Return-Gap & Coupon-Collector Coverage"
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Compares waiting times between consecutive appearances of the same symbol against the theoretical Geometric distribution, plus full-set completion cycles.
+                          </p>
+                        </div>
+                        <GapCoverageChart
+                          stats={results.extended.gapCoverage}
+                          mode={results.mode}
+                        />
+                      </div>
+                    </section>
                   </div>
-                </section>
+                )}
+
+                {/* ============================================================
+                 * PATTERNS, SPECTRUM & DICE GEOMETRY SUITE
+                 * ==========================================================*/}
+                {(activeTab === 'all' || activeTab === 'patterns') && (
+                  <div className="space-y-6">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 pt-2">
+                      <h2 className="text-xl font-display font-medium text-slate-100">
+                        Transitions, Rhythms &amp; Higher-Order Structure
+                      </h2>
+                      <p className="text-xs text-slate-400">
+                        Markov state transitions, multi-lag echoes, Fourier periodicity, and motif balance.
+                      </p>
+                    </div>
+
+                    {/* Markov Transitions & Multi-Lag Autocorrelation */}
+                    <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                      <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-6">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Markov Transition Matrix</span>
+                            <TestInfoPopover testKey="markovMatrix" />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Shows what you chose immediately after each symbol. Notice the dashed diagonal—humans consistently under-populate repeat cells.
+                          </p>
+                        </div>
+                        <TransitionMatrixChart
+                          counts={results.user.transitionCounts}
+                          probs={results.user.transitionProbs}
+                          labels={results.user.labels}
+                          mode={results.mode}
+                        />
+                      </div>
+
+                      <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-6">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Multi-Lag Autocorrelation</span>
+                            <TestInfoPopover testKey="multiLagAutocorr" />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            Checks whether entries correlate with symbols 1 to 6 steps earlier. Catches both immediate switch habits (Lag 1) and rhythmic loops (Lag 3–5).
+                          </p>
+                        </div>
+                        <AutocorrelationChart
+                          autocorrelations={results.user.autocorrelations}
+                          sequenceLength={results.user.length}
+                        />
+                      </div>
+                    </section>
+
+                    {/* Hidden Spectral Periodicity (DFT) */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title="Spectral Peak (DFT)"
+                          description="Scans the full frequency spectrum for hidden repeating beats."
+                          testKey="spectralDft"
+                          formulaHint={`Peak period ~${results.extended.spectral.peakPeriod.toFixed(1)} steps · 95% ceiling ${results.extended.spectral.threshold95.toFixed(1)}×`}
+                          value={`${results.extended.spectral.peakPower.toFixed(1)}×`}
+                          expected={`< ${results.extended.spectral.threshold95.toFixed(1)}×`}
+                          statusLabel={
+                            results.extended.spectral.status === 'periodic'
+                              ? `~${results.extended.spectral.peakPeriod.toFixed(1)}-step rhythm · p = ${results.extended.spectral.pValue.toFixed(3)}`
+                              : `Flat white noise · p = ${results.extended.spectral.pValue.toFixed(2)}`
+                          }
+                          statusTone={
+                            results.extended.spectral.status === 'periodic' ? 'caution' : 'normal'
+                          }
+                          valueColor={
+                            results.extended.spectral.status === 'periodic'
+                              ? 'text-rose-300'
+                              : 'text-purple-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>Fourier Spectral Periodogram (NIST Rhythms)</span>
+                            <TestInfoPopover testKey="spectralDft" />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            True randomness produces flat white noise across all frequencies. Spikes piercing the dashed amber 95% ceiling reveal an unconscious periodic rhythm.
+                          </p>
+                        </div>
+                        <SpectralChart stats={results.extended.spectral} />
+                      </div>
+                    </section>
+
+                    {/* Higher-Order Motif Balance (NIST Coin Trigrams / Dice 3-Roll Poker) */}
+                    <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                      <div className="lg:col-span-4 flex flex-col">
+                        <StatCard
+                          title={
+                            results.extended.serialPattern.kind === 'coin-trigrams'
+                              ? 'NIST 3-Bit Serial (Δψ²)'
+                              : 'Knuth 3-Roll Poker (χ²)'
+                          }
+                          description={
+                            results.extended.serialPattern.kind === 'coin-trigrams'
+                              ? 'Tests balance across all 8 overlapping 3-symbol triplets.'
+                              : 'Tests 3-roll hands (All Different, One Pair, Triple).'
+                          }
+                          testKey={
+                            results.extended.serialPattern.kind === 'coin-trigrams'
+                              ? 'serialCoinTrigrams'
+                              : 'serialDicePoker'
+                          }
+                          formulaHint={`df = ${results.extended.serialPattern.df} · p = ${results.extended.serialPattern.pValue.toFixed(3)}`}
+                          value={results.extended.serialPattern.stat.toFixed(2)}
+                          expected={`df ${results.extended.serialPattern.df}`}
+                          statusLabel={
+                            results.extended.serialPattern.status === 'patterned'
+                              ? `Triplet skew · p = ${results.extended.serialPattern.pValue.toFixed(3)}`
+                              : `Balanced motifs · p = ${results.extended.serialPattern.pValue.toFixed(2)}`
+                          }
+                          statusTone={
+                            results.extended.serialPattern.status === 'patterned'
+                              ? 'bias'
+                              : 'normal'
+                          }
+                          valueColor={
+                            results.extended.serialPattern.status === 'patterned'
+                              ? 'text-amber-300'
+                              : 'text-indigo-300'
+                          }
+                        />
+                      </div>
+
+                      <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                        <div className="mb-4">
+                          <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                            <span>
+                              {results.extended.serialPattern.kind === 'coin-trigrams'
+                                ? 'Higher-Order Trigram Distribution (All 8 Triplets)'
+                                : '3-Roll Dice Poker Hand Distribution'}
+                            </span>
+                            <TestInfoPopover
+                              testKey={
+                                results.extended.serialPattern.kind === 'coin-trigrams'
+                                  ? 'serialCoinTrigrams'
+                                  : 'serialDicePoker'
+                              }
+                            />
+                          </h3>
+                          <p className="text-sm text-slate-400 leading-relaxed">
+                            {results.extended.serialPattern.kind === 'coin-trigrams'
+                              ? 'Every 3-flip pattern should appear equally often in fair randomness. Amber bars highlight significant deviations.'
+                              : 'Compares your 3-roll combinations against fair mathematical expectations (55.6% All Different, 41.7% One Pair, 2.8% Triple).'}
+                          </p>
+                        </div>
+                        <SerialPatternChart stats={results.extended.serialPattern} />
+                      </div>
+                    </section>
+
+                    {/* Dice-Only Counting Step-Size & Endpoint/Edge Avoidance */}
+                    {results.mode === 'dice' &&
+                      results.extended.diceSteps &&
+                      results.extended.edgeBias && (
+                        <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+                          <div className="lg:col-span-4 flex flex-col gap-6">
+                            <StatCard
+                              title="Adjacent Step Bias (±1)"
+                              description="Detects counting habits (2-3-4) or adjacent avoidance."
+                              testKey="diceAdjacentSteps"
+                              formulaHint={`Step χ² = ${results.extended.diceSteps.chi2Stat.toFixed(2)} · Turning pts ${results.extended.diceSteps.turningPoints} vs ${results.extended.diceSteps.expectedTurningPoints.toFixed(1)}`}
+                              value={`${(results.extended.diceSteps.adjacentRate * 100).toFixed(1)}%`}
+                              expected="27.8%"
+                              statusLabel={
+                                results.extended.diceSteps.status === 'counting-bias'
+                                  ? `Counting habit · p = ${results.extended.diceSteps.pValue.toFixed(3)}`
+                                  : results.extended.diceSteps.status === 'adjacent-avoidance'
+                                    ? `Avoiding ±1 jumps · p = ${results.extended.diceSteps.pValue.toFixed(3)}`
+                                    : `Natural jumps · p = ${results.extended.diceSteps.pValue.toFixed(2)}`
+                              }
+                              statusTone={
+                                results.extended.diceSteps.status !== 'natural' ? 'bias' : 'normal'
+                              }
+                              valueColor={
+                                results.extended.diceSteps.status !== 'natural'
+                                  ? 'text-amber-300'
+                                  : 'text-purple-300'
+                              }
+                            />
+
+                            <StatCard
+                              title="Endpoint / Edge Share (1 & 6)"
+                              description="Tests for human 'center bias' favoring middle faces 2–5."
+                              testKey="diceEdgeShare"
+                              formulaHint={`Excess kurtosis: ${results.extended.edgeBias.excessKurtosis.toFixed(2)} (fair die = -1.27)`}
+                              value={`${(results.extended.edgeBias.edgeRate * 100).toFixed(1)}%`}
+                              expected="33.3%"
+                              statusLabel={
+                                results.extended.edgeBias.status === 'edge-avoidance'
+                                  ? `Edge avoidance · p = ${results.extended.edgeBias.pValue.toFixed(3)}`
+                                  : results.extended.edgeBias.status === 'edge-heavy'
+                                    ? `Edge-heavy · p = ${results.extended.edgeBias.pValue.toFixed(3)}`
+                                    : `Balanced edges · p = ${results.extended.edgeBias.pValue.toFixed(2)}`
+                              }
+                              statusTone={
+                                results.extended.edgeBias.status !== 'natural'
+                                  ? 'caution'
+                                  : 'normal'
+                              }
+                              valueColor={
+                                results.extended.edgeBias.status === 'edge-avoidance'
+                                  ? 'text-amber-300'
+                                  : 'text-teal-300'
+                              }
+                            />
+                          </div>
+
+                          <div className="lg:col-span-8 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
+                            <div className="mb-4">
+                              <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                                <span>Dice Step-Size Distribution &amp; Endpoint Balance</span>
+                                <TestInfoPopover testKey="diceStepAndEdgePanel" />
+                              </h3>
+                              <p className="text-sm text-slate-400 leading-relaxed">
+                                Compares jump magnitudes |Xₜ − Xₜ₋₁| against the fair triangular distribution and measures extreme face (1 &amp; 6) representation versus interior faces (2–5).
+                              </p>
+                            </div>
+                            <DiceStepAndEdgeChart
+                              stepStats={results.extended.diceSteps}
+                              edgeStats={results.extended.edgeBias}
+                            />
+                          </div>
+                        </section>
+                      )}
+                  </div>
+                )}
 
                 {/* Cumulative Drift & Random Walk Timeline */}
+                {(activeTab === 'all' || activeTab === 'core') && (
                 <section className="bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
                   <div className="mb-6">
-                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
-                      Cumulative Drift &amp; Random Walk
+                    <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                      <span>Cumulative Drift &amp; Random Walk</span>
+                      <TestInfoPopover testKey="cumulativeDrift" />
                     </h3>
                     <p className="text-sm text-slate-400 max-w-4xl leading-relaxed">
                       Tracks how your running average or cumulative random walk evolved over time. True chance wanders freely within the 95% envelope; humans often steer nervously back toward center whenever they drift.
@@ -612,14 +1253,17 @@ export default function App() {
                     mode={results.mode}
                   />
                 </section>
+                )}
 
                 {/* Monte Carlo Distribution Comparisons */}
+                {(activeTab === 'all' || activeTab === 'core') && (
                 <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                   {/* Shifts Histogram */}
                   <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
                     <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Monte Carlo: State Shifts
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                        <span>Monte Carlo: State Shifts</span>
+                        <TestInfoPopover testKey="mcStateShifts" />
                       </h3>
                       <p className="text-sm text-slate-400 leading-relaxed">
                         You recorded{' '}
@@ -647,8 +1291,9 @@ export default function App() {
                   {/* Streaks Histogram */}
                   <div className="bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
                     <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Monte Carlo: Maximum Streak
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                        <span>Monte Carlo: Maximum Streak</span>
+                        <TestInfoPopover testKey="mcMaxStreak" />
                       </h3>
                       <p className="text-sm text-slate-400 leading-relaxed">
                         Your longest unbroken run was{' '}
@@ -676,8 +1321,9 @@ export default function App() {
                   {/* LZ Complexity Histogram */}
                   <div className="lg:col-span-2 bg-slate-900/45 backdrop-blur-md p-7 md:p-9 rounded-3xl border border-white/10">
                     <div className="mb-6">
-                      <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5">
-                        Monte Carlo: Lempel-Ziv Complexity
+                      <h3 className="text-xl font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                        <span>Monte Carlo: Lempel-Ziv Complexity</span>
+                        <TestInfoPopover testKey="mcLzComplexity" />
                       </h3>
                       <p className="text-sm text-slate-400 max-w-3xl leading-relaxed">
                         Your sequence parsed into{' '}
@@ -702,13 +1348,16 @@ export default function App() {
                     />
                   </div>
                 </section>
+                )}
 
                 {/* Outcome Frequency & Run Lengths */}
+                {(activeTab === 'all' || activeTab === 'core') && (
                 <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                   <div className="lg:col-span-5 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
                     <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Outcome Frequency Balance
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                        <span>Outcome Frequency Balance</span>
+                        <TestInfoPopover testKey="outcomeFrequency" />
                       </h3>
                       <p className="text-sm text-slate-400 leading-relaxed">
                         Observed counts versus fair mathematical expectation.
@@ -730,8 +1379,9 @@ export default function App() {
 
                   <div className="lg:col-span-7 bg-slate-900/45 backdrop-blur-md p-7 md:p-8 rounded-3xl border border-white/10 flex flex-col justify-between">
                     <div className="mb-6">
-                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5">
-                        Run-Length Distribution
+                      <h3 className="text-lg font-display font-medium text-slate-100 mb-1.5 flex items-center gap-2 flex-wrap">
+                        <span>Run-Length Distribution</span>
+                        <TestInfoPopover testKey="runLengthDist" />
                       </h3>
                       <p className="text-sm text-slate-400 leading-relaxed">
                         Exact breakdown of how many singletons (Len 1), doubles (Len 2), triples (Len 3), and longer clumps you produced versus true random expectation.
@@ -743,6 +1393,7 @@ export default function App() {
                     />
                   </div>
                 </section>
+                )}
 
                 {/* Recent Session Rounds + Quick Reset */}
                 {history.length > 0 && (
@@ -757,6 +1408,7 @@ export default function App() {
                           setInputString('');
                           setResults(null);
                           setWasTrueRng(false);
+                          resetTiming();
                           window.scrollTo({ top: 0, behavior: 'smooth' });
                         }}
                         className="inline-flex items-center gap-1.5 text-xs font-medium text-purple-300 hover:text-purple-200 transition-colors whitespace-nowrap"
